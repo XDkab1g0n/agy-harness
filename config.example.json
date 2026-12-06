@@ -5,5 +5,19 @@
   "high_invocations_in_turn": 12,
   "consecutive_errors_warn": 2,
   "cooldown_invocations": 4,
-  "ui_every_n": 3
+  "ui_every_n": 3,
+  "model_thresholds": {
+    "gemini": {
+      "warn_context_tokens": 120000,
+      "critical_context_tokens": 200000
+    },
+    "claude": {
+      "warn_context_tokens": 80000,
+      "critical_context_tokens": 140000
+    },
+    "gpt-4o": {
+      "warn_context_tokens": 70000,
+      "critical_context_tokens": 110000
+    }
+  }
 }

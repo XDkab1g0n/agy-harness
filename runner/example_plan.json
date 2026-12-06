@@ -1,5 +1,5 @@
 {
-  "state_file": "../.harness/state.md",
+  "state_file": ".harness/state.md",
   "max_state_bytes": 12000,
   "poll_interval_sec": 3,
   "phases": [

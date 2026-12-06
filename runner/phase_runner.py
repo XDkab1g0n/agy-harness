@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import ctypes.wintypes as wintypes
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,6 +21,7 @@ DEFAULT_STATE_FILE = ".harness/state.md"
 DEFAULT_MAX_STATE_BYTES = 12000
 DEFAULT_POLL_INTERVAL_SEC = 3.0
 DEFAULT_TIMEOUT_SEC = 300.0
+DEFAULT_VERIFY_TIMEOUT_SEC = 120.0
 DEFAULT_MAX_RETRIES = 1
 FAILURE_TAIL_LINES = 40
 
@@ -32,6 +36,14 @@ class PhaseSpec:
     timeout_sec: float = DEFAULT_TIMEOUT_SEC
     verify_cmd: str | None = None
     max_retries: int = DEFAULT_MAX_RETRIES
+    verify_timeout_sec: float = DEFAULT_VERIFY_TIMEOUT_SEC
+    require_state_update: bool | None = None
+
+    @property
+    def needs_state_update(self) -> bool:
+        if self.require_state_update is not None:
+            return self.require_state_update
+        return not self.verify_cmd
 
 
 @dataclass(frozen=True)
@@ -43,11 +55,13 @@ class PlanSpec:
     max_state_bytes: int
     poll_interval_sec: float
     phases: list[PhaseSpec]
+    work_dir: Path
 
 
-def load_plan(plan_path: str | Path) -> PlanSpec:
+def load_plan(plan_path: str | Path, work_dir: Path | None = None) -> PlanSpec:
     """Load and validate a phase runner JSON plan."""
     path = Path(plan_path)
+    plan_dir = path.resolve().parent
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("Plan must be a JSON object")
@@ -72,13 +86,33 @@ def load_plan(plan_path: str | Path) -> PlanSpec:
                 timeout_sec=float(item.get("timeout_sec") or DEFAULT_TIMEOUT_SEC),
                 verify_cmd=str(item["verify_cmd"]).strip() if item.get("verify_cmd") else None,
                 max_retries=max(0, int(item.get("max_retries", DEFAULT_MAX_RETRIES))),
+                verify_timeout_sec=max(
+                    1.0,
+                    float(item.get("verify_timeout_sec") or DEFAULT_VERIFY_TIMEOUT_SEC),
+                ),
+                require_state_update=(
+                    bool(item["require_state_update"])
+                    if "require_state_update" in item and item["require_state_update"] is not None
+                    else None
+                ),
             )
         )
+
+    raw_work_dir = raw.get("work_dir")
+    if work_dir is not None:
+        resolved_work_dir = work_dir.resolve()
+    elif raw_work_dir:
+        wd = Path(str(raw_work_dir))
+        resolved_work_dir = wd.resolve() if wd.is_absolute() else (plan_dir / wd).resolve()
+    elif plan_dir.name == ".harness":
+        resolved_work_dir = plan_dir.parent.resolve()
+    else:
+        resolved_work_dir = Path.cwd().resolve()
 
     state_rel = str(raw.get("state_file") or DEFAULT_STATE_FILE)
     state_file = Path(state_rel)
     if not state_file.is_absolute():
-        state_file = path.resolve().parent / state_file
+        state_file = (resolved_work_dir / state_file).resolve()
 
     project_id = raw.get("project_id") or os.environ.get("ANTIGRAVITY_PROJECT_ID") or None
     return PlanSpec(
@@ -87,18 +121,63 @@ def load_plan(plan_path: str | Path) -> PlanSpec:
         max_state_bytes=max(256, int(raw.get("max_state_bytes") or DEFAULT_MAX_STATE_BYTES)),
         poll_interval_sec=max(0.2, float(raw.get("poll_interval_sec") or DEFAULT_POLL_INTERVAL_SEC)),
         phases=phases,
+        work_dir=resolved_work_dir,
     )
 
 
+def _utf8_safe_prefix(data: bytes, max_bytes: int) -> str:
+    return data[:max(0, max_bytes)].decode("utf-8", errors="ignore")
+
+
+def _utf8_safe_suffix(data: bytes, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    start = max(0, len(data) - max_bytes)
+    while start < len(data) and (data[start] & 0xC0) == 0x80:
+        start += 1
+    return data[start:].decode("utf-8", errors="ignore")
+
+
 def read_bounded_state(state_file: Path, max_bytes: int) -> str:
-    """Read state.md up to max_bytes (UTF-8 safe truncation keeping the tail/header)."""
+    """Read state.md up to max_bytes, preserving head (Goal) and tail (Next Step) UTF-8 safely."""
     if not state_file.is_file():
         return ""
     data = state_file.read_bytes()
-    if len(data) <= max_bytes:
-        return data.decode("utf-8", errors="replace").strip()
-    truncated = data[-max_bytes:].decode("utf-8", errors="replace").strip()
-    return f"[...truncated older state to {max_bytes}B...]\n{truncated}"
+    full_text = data.decode("utf-8", errors="replace").strip()
+    if not full_text:
+        return ""
+    full_bytes = full_text.encode("utf-8")
+    if len(full_bytes) <= max_bytes:
+        return full_text
+
+    marker = f"\n\n[...truncated middle of state.md to fit {max_bytes}B...]\n\n"
+    marker_bytes = marker.encode("utf-8")
+    if max_bytes <= len(marker_bytes) + 32:
+        return _utf8_safe_prefix(full_bytes, max_bytes).strip()
+
+    budget = max_bytes - len(marker_bytes)
+    head_budget = max(16, int(budget * 0.30))
+    tail_budget = max(16, budget - head_budget)
+
+    head_raw = _utf8_safe_prefix(full_bytes, head_budget)
+    nl_head = head_raw.rfind("\n")
+    if nl_head >= len(head_raw) // 2:
+        head_raw = head_raw[:nl_head]
+    head_text = head_raw.rstrip()
+
+    tail_raw = _utf8_safe_suffix(full_bytes, tail_budget)
+    nl_tail = tail_raw.find("\n")
+    if 0 <= nl_tail <= len(tail_raw) // 2:
+        tail_raw = tail_raw[nl_tail + 1 :]
+    tail_text = tail_raw.lstrip()
+
+    combined = f"{head_text}{marker}{tail_text}".strip()
+    while len(combined.encode("utf-8")) > max_bytes and len(tail_text) > 16:
+        tail_bytes = tail_text.encode("utf-8")
+        excess = len(combined.encode("utf-8")) - max_bytes
+        tail_text = _utf8_safe_suffix(tail_bytes, max(0, len(tail_bytes) - excess)).lstrip()
+        combined = f"{head_text}{marker}{tail_text}".strip()
+    return combined
 
 
 def build_phase_prompt(
@@ -195,6 +274,32 @@ class ConversationClient:
         state = res.get("state") or {}
         return str(state.get("runState") or "")
 
+    def mark_timed_out(self, conversation_id: str, tags: list[str] | None = None) -> bool:
+        """Best-effort annotation marking a timed-out conversation while preserving existing tags."""
+        existing_tags: list[str] = []
+        try:
+            conv = self.call("GetConversation", {"conversationId": conversation_id})
+            ann = conv.get("annotations") or {}
+            meta = conv.get("metadata") or {}
+            raw_tags = ann.get("tags") or meta.get("tags") or []
+            if isinstance(raw_tags, list):
+                existing_tags = [str(t) for t in raw_tags if t]
+        except RuntimeError:
+            pass
+
+        merged_tags = list(dict.fromkeys([*existing_tags, *(tags or []), "timed-out"]))
+        try:
+            self.call(
+                "UpdateConversation",
+                {
+                    "conversationId": conversation_id,
+                    "annotations": {"tags": merged_tags},
+                },
+            )
+            return True
+        except RuntimeError:
+            return False
+
 
 def wait_for_idle(
     client: ConversationClient,
@@ -203,33 +308,160 @@ def wait_for_idle(
     poll_interval_sec: float,
 ) -> str:
     """Poll GetConversation until RUN_STATE_IDLE or abort on cancelling/timeout."""
-    deadline = time.monotonic() + timeout_sec
+    now = time.monotonic()
+    deadline = now + timeout_sec
+    startup_grace_deadline = now + min(timeout_sec, poll_interval_sec * 3.0)
+    seen_running = False
     while True:
         run_state = client.get_run_state(conversation_id)
-        if run_state == "RUN_STATE_IDLE":
-            return run_state
-        if run_state == "RUN_STATE_CANCELLING":
+        now = time.monotonic()
+        if run_state == "RUN_STATE_RUNNING":
+            seen_running = True
+        elif run_state == "RUN_STATE_IDLE":
+            if seen_running or now >= startup_grace_deadline or now >= deadline:
+                return run_state
+            time.sleep(min(poll_interval_sec, max(0.0, deadline - now)))
+            continue
+        elif run_state == "RUN_STATE_CANCELLING":
             raise RuntimeError(f"Conversation {conversation_id} was cancelled ({run_state})")
-        if time.monotonic() >= deadline:
+        if now >= deadline:
             raise TimeoutError(
                 f"Conversation {conversation_id} timed out after {timeout_sec}s (state={run_state})"
             )
-        time.sleep(poll_interval_sec)
+        time.sleep(min(poll_interval_sec, max(0.0, deadline - now)))
 
 
-def run_verify(verify_cmd: str, cwd: Path) -> tuple[int, str]:
+def _decode_stream(data: str | bytes | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _kill_win32_process_tree(root_pid: int) -> None:
+    """Terminate root_pid and all descendant processes via Win32 Toolhelp32 snapshot."""
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_TERMINATE = 0x0001
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        return
+
+    children_map: dict[int, list[int]] = {}
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            while True:
+                children_map.setdefault(entry.th32ParentProcessID, []).append(
+                    entry.th32ProcessID
+                )
+                if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+    finally:
+        kernel32.CloseHandle(snap)
+
+    order: list[int] = []
+    queue = [root_pid]
+    seen: set[int] = set()
+    while queue:
+        pid = queue.pop(0)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        order.append(pid)
+        queue.extend(children_map.get(pid, []))
+
+    for pid in reversed(order):
+        handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+        if handle:
+            try:
+                kernel32.TerminateProcess(handle, 124)
+            finally:
+                kernel32.CloseHandle(handle)
+
+
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    if os.name == "nt":
+        try:
+            _kill_win32_process_tree(proc.pid)
+        except OSError:
+            pass
+    else:
+        try:
+            import signal
+
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (OSError, AttributeError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def run_verify(
+    verify_cmd: str,
+    cwd: Path,
+    timeout_sec: float = DEFAULT_VERIFY_TIMEOUT_SEC,
+) -> tuple[int, str]:
     """Run local deterministic verification command without consuming LLM tokens."""
-    proc = subprocess.run(
-        verify_cmd,
-        shell=True,
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
+    popen_kwargs: dict[str, Any] = {
+        "shell": True,
+        "cwd": str(cwd),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    else:
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+    proc = subprocess.Popen(verify_cmd, **popen_kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_sec)
+    except subprocess.TimeoutExpired as exc:
+        _kill_process_tree(proc)
+        try:
+            rem_out, rem_err = proc.communicate(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            rem_out, rem_err = "", ""
+        out = _decode_stream(exc.stdout) + _decode_stream(rem_out)
+        err = _decode_stream(exc.stderr) + _decode_stream(rem_err)
+        proc_output = "\n".join(part for part in (out, err) if part).strip()
+        tail = _tail_lines(proc_output)
+        header = f"verify_cmd timed out after {timeout_sec}s"
+        return 124, f"{header}\n{tail}".strip() if tail else header
+
+    combined = "\n".join(part for part in (stdout, stderr) if part).strip()
     return proc.returncode, _tail_lines(combined)
+
+
+def _state_fingerprint(state_file: Path) -> tuple[bool, int, str]:
+    if not state_file.is_file():
+        return False, 0, ""
+    data = state_file.read_bytes()
+    return True, len(data), hashlib.sha256(data).hexdigest()
 
 
 def execute_plan(
@@ -240,7 +472,7 @@ def execute_plan(
 ) -> list[dict[str, Any]]:
     """Execute all phases sequentially with fresh sessions and bounded state handoffs."""
     plan.state_file.parent.mkdir(parents=True, exist_ok=True)
-    cwd = work_dir or plan.state_file.parent.parent
+    cwd = work_dir.resolve() if work_dir is not None else plan.work_dir
     summary: list[dict[str, Any]] = []
 
     for idx, phase in enumerate(plan.phases, start=1):
@@ -270,31 +502,68 @@ def execute_plan(
 
         for attempt in range(1, attempts + 1):
             prior_state = read_bounded_state(plan.state_file, plan.max_state_bytes)
+            before_fp = _state_fingerprint(plan.state_file)
             prompt = build_phase_prompt(phase, plan.state_file, prior_state, failure_tail)
             title = f"[harness:{phase.name}] attempt {attempt}"
+            phase_tags = ["agy-harness", phase.name]
             conv_id = client.create_conversation(
                 title=title,
                 model=phase.model,
-                tags=["agy-harness", phase.name],
+                tags=phase_tags,
                 prompt_text=prompt,
                 project_id=plan.project_id,
             )
             conv_ids.append(conv_id)
-            wait_for_idle(client, conv_id, phase.timeout_sec, plan.poll_interval_sec)
+            try:
+                wait_for_idle(client, conv_id, phase.timeout_sec, plan.poll_interval_sec)
+            except TimeoutError as exc:
+                tagged = client.mark_timed_out(conv_id, phase_tags)
+                tag_status = (
+                    "was tagged 'timed-out'"
+                    if tagged
+                    else "could not be tagged 'timed-out' (UpdateConversation failed)"
+                )
+                raise TimeoutError(
+                    f"{exc}. Antigravity ConversationService has no cancel RPC; "
+                    f"conversation '{conv_id}' {tag_status} and may still be running in the background."
+                ) from exc
+
+            if phase.needs_state_update:
+                after_fp = _state_fingerprint(plan.state_file)
+                state_updated = after_fp[0] and after_fp[1] > 0 and after_fp[2] != before_fp[2]
+                if not state_updated and not phase.verify_cmd:
+                    failure_tail = (
+                        f"Phase ended in RUN_STATE_IDLE without updating {plan.state_file}; "
+                        "complete the phase work and write handoff state."
+                    )
+                    continue
+            else:
+                state_updated = True
 
             if not phase.verify_cmd:
                 passed = True
                 break
 
-            rc, tail = run_verify(phase.verify_cmd, cwd)
-            if rc == 0:
+            rc, tail = run_verify(
+                phase.verify_cmd,
+                cwd,
+                timeout_sec=phase.verify_timeout_sec,
+            )
+            if rc == 0 and state_updated:
                 passed = True
                 break
-            failure_tail = f"exit_code={rc}\n{tail}".strip()
+            parts: list[str] = []
+            if rc != 0:
+                parts.append(f"exit_code={rc}\n{tail}".strip())
+            if not state_updated:
+                parts.append(
+                    f"verify_cmd succeeded but {plan.state_file} was not updated (require_state_update=true)."
+                )
+            failure_tail = "\n".join(parts).strip()
 
         if not passed:
             raise RuntimeError(
-                f"Phase '{phase.name}' failed verify_cmd after {attempts} attempt(s): {failure_tail}"
+                f"Phase '{phase.name}' failed after {attempts} attempt(s): {failure_tail}"
             )
 
         summary.append(
@@ -313,15 +582,17 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for cross-session phase runner."""
     parser = argparse.ArgumentParser(description="agy-harness Cross-Session Phase Runner")
     parser.add_argument("--plan", required=True, help="Path to plan JSON file")
+    parser.add_argument("--work-dir", default=None, help="Project working directory (defaults to CWD)")
     parser.add_argument("--dry-run", action="store_true", help="Validate plan and preview prompts")
     parser.add_argument("--ls-address", default=None, help="Override ANTIGRAVITY_LS_ADDRESS")
     parser.add_argument("--csrf-token", default=None, help="Override ANTIGRAVITY_CSRF_TOKEN")
     args = parser.parse_args(argv)
 
-    plan = load_plan(args.plan)
+    work_dir = Path(args.work_dir) if args.work_dir else None
+    plan = load_plan(args.plan, work_dir=work_dir)
     if args.dry_run:
-        results = execute_plan(plan, client=None, dry_run=True)
-        print(json.dumps({"dry_run": True, "state_file": str(plan.state_file), "phases": results}, ensure_ascii=False, indent=2))
+        results = execute_plan(plan, client=None, dry_run=True, work_dir=work_dir)
+        print(json.dumps({"dry_run": True, "state_file": str(plan.state_file), "work_dir": str(plan.work_dir), "phases": results}, ensure_ascii=False, indent=2))
         return 0
 
     ls_address = args.ls_address or os.environ.get("ANTIGRAVITY_LS_ADDRESS")
@@ -334,7 +605,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     client = ConversationClient(ls_address, csrf_token)
-    results = execute_plan(plan, client=client, dry_run=False)
+    results = execute_plan(plan, client=client, dry_run=False, work_dir=work_dir)
     print(json.dumps({"dry_run": False, "phases": results}, ensure_ascii=False, indent=2))
     return 0
 

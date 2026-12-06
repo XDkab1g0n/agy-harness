@@ -17,6 +17,8 @@ from meter_core import (  # noqa: E402
     build_hook_response,
     evaluate_guard,
     parse_transcript,
+    parse_transcript_incremental,
+    resolve_context_thresholds,
 )
 
 
@@ -213,6 +215,192 @@ class TestMeterCore(unittest.TestCase):
             prev_state=first.next_state,
         )
         self.assertEqual(after_cd.alert_code, "WARN_CTX")
+
+    def test_incremental_parsing_handles_partial_eof_and_truncation_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "transcript.jsonl"
+            row1 = json.dumps(
+                {
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T10:00:00Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 5000,
+                    "cache_read_tokens": 15000,
+                    "output_tokens": 100,
+                }
+            )
+            row2 = json.dumps(
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-06T10:00:10Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 2000,
+                    "cache_read_tokens": 28000,
+                    "output_tokens": 120,
+                }
+            )
+            # Write row1 complete + row2 partial (no trailing newline yet)
+            split_at = len(row2) // 2
+            p.write_text(row1 + "\n" + row2[:split_at], encoding="utf-8")
+
+            m1, cur1 = parse_transcript_incremental(str(p), prev_cursor=None)
+            self.assertEqual(m1.invocations, 1)
+            self.assertEqual(m1.context_tokens, 20000)
+
+            # Finish writing row2 + newline -> should not skip partial line
+            with p.open("a", encoding="utf-8") as fh:
+                fh.write(row2[split_at:] + "\n")
+
+            m2, cur2 = parse_transcript_incremental(str(p), prev_cursor=cur1)
+            self.assertEqual(m2.invocations, 2)
+            self.assertEqual(m2.context_tokens, 30000)
+
+            # Truncate/rewrite file (e.g., compact) -> cursor resets cleanly
+            _write_jsonl(
+                p,
+                [
+                    {
+                        "step_index": 0,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "created_at": "2026-12-06T11:00:00Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 4000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 50,
+                    }
+                ],
+            )
+            m3, _ = parse_transcript_incremental(str(p), prev_cursor=cur2)
+            self.assertEqual(m3.invocations, 1)
+            self.assertEqual(m3.context_tokens, 4000)
+
+    def test_incremental_parsing_detects_same_prefix_midfile_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "transcript.jsonl"
+            header = {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-06T10:00:00Z",
+                "padding": "x" * 260,
+            }
+            row_a = {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-06T10:00:10Z",
+                "input_tokens": 1000,
+                "cache_read_tokens": 0,
+                "output_tokens": 50,
+            }
+            row_b = {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-06T10:00:10Z",
+                "input_tokens": 9000,
+                "cache_read_tokens": 0,
+                "output_tokens": 50,
+            }
+            _write_jsonl(p, [header, row_a])
+            m1, cur1 = parse_transcript_incremental(str(p), prev_cursor=None)
+            self.assertEqual(m1.context_tokens, 1000)
+
+            _write_jsonl(p, [header, row_b])
+            m2, _ = parse_transcript_incremental(str(p), prev_cursor=cur1)
+            self.assertEqual(m2.context_tokens, 9000)
+
+    def test_model_thresholds_override_and_fallback(self) -> None:
+        cfg = dict(
+            DEFAULT_CONFIG,
+            model_thresholds={
+                "gemini": {"warn_context_tokens": 120000, "critical_context_tokens": 200000},
+                "gemini-4-neon-high": {"warn_context_tokens": 150000, "critical_context_tokens": 250000},
+            },
+        )
+        self.assertEqual(resolve_context_thresholds("gemini-4-neon-high", cfg), (150000, 250000))
+        self.assertEqual(resolve_context_thresholds("gemini-3-flash", cfg), (120000, 200000))
+        self.assertEqual(resolve_context_thresholds("unknown-model", cfg), (80000, 140000))
+
+        # 130k should be silent on gemini-4-neon-high (warn=150k), but WARN on unknown (warn=80k)
+        d_neon = evaluate_guard(
+            TranscriptMetrics(
+                context_tokens=130000,
+                latest_cache_hit_pct=90.0,
+                invocations=4,
+                model="gemini-4-neon-high",
+            ),
+            invocation_num=2,
+            config=cfg,
+        )
+        self.assertIsNone(d_neon.alert_code)
+
+        d_other = evaluate_guard(
+            TranscriptMetrics(
+                context_tokens=130000,
+                latest_cache_hit_pct=90.0,
+                invocations=4,
+                model="other-model",
+            ),
+            invocation_num=2,
+            config=cfg,
+        )
+        self.assertEqual(d_other.alert_code, "WARN_CTX")
+
+    def test_cache_drop_suppresses_model_switch_and_input_dilution_and_uses_neutral_text(self) -> None:
+        cfg = dict(DEFAULT_CONFIG)
+
+        # Model switched -> suppress CACHE_DROP
+        d_switch = evaluate_guard(
+            TranscriptMetrics(
+                context_tokens=30000,
+                latest_input_tokens=30000,
+                latest_cache_read_tokens=0,
+                latest_cache_hit_pct=0.0,
+                invocations=4,
+                model_switched=True,
+            ),
+            invocation_num=2,
+            config=cfg,
+        )
+        self.assertIsNone(d_switch.alert_code)
+
+        # Prefix cache_read stayed >= previous step (only diluted by big new input) -> suppress
+        d_diluted = evaluate_guard(
+            TranscriptMetrics(
+                context_tokens=40000,
+                latest_input_tokens=28000,
+                latest_cache_read_tokens=12000,
+                prev_cache_read_tokens=10000,
+                latest_cache_hit_pct=30.0,
+                invocations=4,
+            ),
+            invocation_num=2,
+            config=cfg,
+        )
+        self.assertIsNone(d_diluted.alert_code)
+
+        # Genuine drop -> triggers with neutral diagnostic wording
+        d_drop = evaluate_guard(
+            TranscriptMetrics(
+                context_tokens=40000,
+                latest_input_tokens=35000,
+                latest_cache_read_tokens=5000,
+                prev_cache_read_tokens=30000,
+                latest_cache_hit_pct=12.5,
+                invocations=4,
+            ),
+            invocation_num=2,
+            config=cfg,
+        )
+        self.assertEqual(d_drop.alert_code, "CACHE_DROP")
+        self.assertNotIn("Prefix cache thrashing detected", d_drop.model_message)
+        self.assertIn("Possible causes:", d_drop.model_message)
 
 
 if __name__ == "__main__":

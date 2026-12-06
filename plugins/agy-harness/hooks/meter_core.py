@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import datetime
+import fnmatch
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
 from typing import Any
+
+CURSOR_VERSION = 1
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "warn_context_tokens": 80000,
@@ -19,6 +23,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "consecutive_errors_warn": 2,
     "cooldown_invocations": 4,
     "ui_every_n": 3,
+    "model_thresholds": {},
 }
 
 SEVERITY_RANK: dict[str, int] = {
@@ -48,6 +53,8 @@ class TranscriptMetrics:
     consecutive_errors: int = 0
     elapsed_sec: float = 0.0
     model: str = ""
+    prev_cache_read_tokens: int = 0
+    model_switched: bool = False
 
 
 @dataclass(frozen=True)
@@ -84,9 +91,41 @@ def load_config(plugin_data_dir: str | None = None) -> dict[str, Any]:
         if isinstance(raw, dict):
             for key in DEFAULT_CONFIG:
                 if key in raw and raw[key] is not None:
-                    cfg[key] = raw[key]
+                    if key == "model_thresholds":
+                        if isinstance(raw[key], dict):
+                            cfg[key] = dict(raw[key])
+                    else:
+                        cfg[key] = raw[key]
             break
     return cfg
+
+
+def resolve_context_thresholds(model: str, config: dict[str, Any]) -> tuple[int, int]:
+    """Resolve (warn_tokens, critical_tokens) using optional model_thresholds overrides."""
+    warn = int(config["warn_context_tokens"])
+    crit = int(config["critical_context_tokens"])
+    overrides = config.get("model_thresholds")
+    if not model or not isinstance(overrides, dict):
+        return warn, crit
+
+    model_l = model.lower()
+    matches: list[tuple[str, dict[str, Any]]] = []
+    for pattern, entry in overrides.items():
+        if not isinstance(pattern, str) or not pattern or not isinstance(entry, dict):
+            continue
+        pat_l = pattern.lower()
+        if fnmatch.fnmatch(model_l, pat_l) or pat_l in model_l:
+            matches.append((pattern, entry))
+
+    if not matches:
+        return warn, crit
+
+    _, best = max(matches, key=lambda item: (len(item[0]), item[0]))
+    if best.get("warn_context_tokens") is not None:
+        warn = int(best["warn_context_tokens"])
+    if best.get("critical_context_tokens") is not None:
+        crit = int(best["critical_context_tokens"])
+    return warn, crit
 
 
 def _parse_iso_timestamp(value: Any) -> datetime | None:
@@ -105,76 +144,74 @@ def _as_int(value: Any) -> int:
         return 0
 
 
-def parse_transcript(transcript_path: str) -> TranscriptMetrics:
-    """Parse Antigravity transcript.jsonl line-by-line into TranscriptMetrics."""
-    if not transcript_path:
-        return TranscriptMetrics()
-    path = Path(transcript_path)
-    if not path.is_file():
-        return TranscriptMetrics()
+def _new_accumulators() -> dict[str, Any]:
+    return {
+        "latest_input": 0,
+        "latest_cache_read": 0,
+        "prev_cache_read": 0,
+        "total_uncached": 0,
+        "total_cache_read": 0,
+        "total_output": 0,
+        "invocations": 0,
+        "invocations_in_turn": 0,
+        "user_turns": 0,
+        "tool_calls": 0,
+        "consecutive_errors": 0,
+        "model": "",
+        "model_switched": False,
+        "first_ts": None,
+        "last_ts": None,
+    }
 
-    latest_input = 0
-    latest_cache_read = 0
-    total_uncached = 0
-    total_cache_read = 0
-    total_output = 0
-    invocations = 0
-    invocations_in_turn = 0
-    user_turns = 0
-    tool_calls = 0
-    consecutive_errors = 0
-    model = ""
-    first_ts: datetime | None = None
-    last_ts: datetime | None = None
 
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
+def _apply_transcript_row(acc: dict[str, Any], row: dict[str, Any]) -> None:
+    ts = _parse_iso_timestamp(row.get("created_at"))
+    if ts is not None:
+        iso_ts = ts.isoformat()
+        if acc["first_ts"] is None:
+            acc["first_ts"] = iso_ts
+        acc["last_ts"] = iso_ts
 
-                ts = _parse_iso_timestamp(row.get("created_at"))
-                if ts is not None:
-                    if first_ts is None:
-                        first_ts = ts
-                    last_ts = ts
+    row_type = row.get("type")
+    status = row.get("status")
 
-                row_type = row.get("type")
-                status = row.get("status")
+    if row_type == "USER_INPUT":
+        acc["user_turns"] += 1
+        acc["invocations_in_turn"] = 0
+    elif row_type == "PLANNER_RESPONSE":
+        acc["invocations"] += 1
+        acc["invocations_in_turn"] += 1
+        in_tok = _as_int(row.get("input_tokens"))
+        cache_tok = _as_int(row.get("cache_read_tokens"))
+        out_tok = _as_int(row.get("output_tokens"))
+        acc["prev_cache_read"] = acc["latest_cache_read"]
+        acc["latest_input"] = in_tok
+        acc["latest_cache_read"] = cache_tok
+        acc["total_uncached"] += in_tok
+        acc["total_cache_read"] += cache_tok
+        acc["total_output"] += out_tok
+        row_model = row.get("model")
+        if isinstance(row_model, str) and row_model:
+            prev_model = acc["model"]
+            acc["model_switched"] = bool(prev_model and row_model != prev_model)
+            acc["model"] = row_model
+        else:
+            acc["model_switched"] = False
+        calls = row.get("tool_calls")
+        if isinstance(calls, list):
+            acc["tool_calls"] += len(calls)
 
-                if row_type == "USER_INPUT":
-                    user_turns += 1
-                    invocations_in_turn = 0
-                elif row_type == "PLANNER_RESPONSE":
-                    invocations += 1
-                    invocations_in_turn += 1
-                    in_tok = _as_int(row.get("input_tokens"))
-                    cache_tok = _as_int(row.get("cache_read_tokens"))
-                    out_tok = _as_int(row.get("output_tokens"))
-                    latest_input = in_tok
-                    latest_cache_read = cache_tok
-                    total_uncached += in_tok
-                    total_cache_read += cache_tok
-                    total_output += out_tok
-                    if isinstance(row.get("model"), str) and row["model"]:
-                        model = row["model"]
-                    calls = row.get("tool_calls")
-                    if isinstance(calls, list):
-                        tool_calls += len(calls)
+    if status == "ERROR":
+        acc["consecutive_errors"] += 1
+    elif status == "DONE" and row_type != "USER_INPUT":
+        acc["consecutive_errors"] = 0
 
-                if status == "ERROR":
-                    consecutive_errors += 1
-                elif status == "DONE" and row_type != "USER_INPUT":
-                    consecutive_errors = 0
-    except OSError:
-        return TranscriptMetrics()
+
+def _metrics_from_accumulators(acc: dict[str, Any]) -> TranscriptMetrics:
+    latest_input = int(acc["latest_input"])
+    latest_cache_read = int(acc["latest_cache_read"])
+    total_uncached = int(acc["total_uncached"])
+    total_cache_read = int(acc["total_cache_read"])
 
     context_tokens = latest_input + latest_cache_read
     latest_cache_hit_pct = (
@@ -186,6 +223,8 @@ def parse_transcript(transcript_path: str) -> TranscriptMetrics:
     overall_cache_hit_pct = (
         round((total_cache_read / total_in) * 100.0, 1) if total_in > 0 else None
     )
+    first_ts = _parse_iso_timestamp(acc.get("first_ts"))
+    last_ts = _parse_iso_timestamp(acc.get("last_ts"))
     elapsed_sec = (
         max(0.0, (last_ts - first_ts).total_seconds())
         if first_ts is not None and last_ts is not None
@@ -199,16 +238,111 @@ def parse_transcript(transcript_path: str) -> TranscriptMetrics:
         latest_cache_hit_pct=latest_cache_hit_pct,
         total_uncached_input=total_uncached,
         total_cache_read=total_cache_read,
-        total_output=total_output,
+        total_output=int(acc["total_output"]),
         overall_cache_hit_pct=overall_cache_hit_pct,
-        invocations=invocations,
-        invocations_in_turn=invocations_in_turn,
-        user_turns=user_turns,
-        tool_calls=tool_calls,
-        consecutive_errors=consecutive_errors,
+        invocations=int(acc["invocations"]),
+        invocations_in_turn=int(acc["invocations_in_turn"]),
+        user_turns=int(acc["user_turns"]),
+        tool_calls=int(acc["tool_calls"]),
+        consecutive_errors=int(acc["consecutive_errors"]),
         elapsed_sec=elapsed_sec,
-        model=model,
+        model=str(acc.get("model") or ""),
+        prev_cache_read_tokens=int(acc.get("prev_cache_read", 0)),
+        model_switched=bool(acc.get("model_switched", False)),
     )
+
+
+def parse_transcript_incremental(
+    transcript_path: str,
+    prev_cursor: dict[str, Any] | None = None,
+    *,
+    allow_partial_eof: bool = False,
+) -> tuple[TranscriptMetrics, dict[str, Any] | None]:
+    """Incrementally parse transcript.jsonl using a byte-offset cursor with truncation reset."""
+    if not transcript_path:
+        return TranscriptMetrics(), None
+    path = Path(transcript_path)
+    if not path.is_file():
+        return TranscriptMetrics(), None
+
+    try:
+        resolved_path = str(path.resolve())
+        with path.open("rb") as fh:
+            st_size = os.fstat(fh.fileno()).st_size
+            head_hash = hashlib.sha256(fh.read(256)).hexdigest()
+
+            acc = _new_accumulators()
+            offset = 0
+            prev_offset = prev_cursor.get("offset") if isinstance(prev_cursor, dict) else None
+            prev_tail_hash = prev_cursor.get("tail_hash") if isinstance(prev_cursor, dict) else None
+            if (
+                isinstance(prev_cursor, dict)
+                and prev_cursor.get("version") == CURSOR_VERSION
+                and prev_cursor.get("path") == resolved_path
+                and prev_cursor.get("head_hash") == head_hash
+                and isinstance(prev_offset, int)
+                and 0 <= prev_offset <= st_size
+                and isinstance(prev_cursor.get("acc"), dict)
+            ):
+                tail_ok = True
+                if prev_offset > 0:
+                    tail_start = max(0, prev_offset - 256)
+                    fh.seek(tail_start)
+                    actual_tail_hash = hashlib.sha256(
+                        fh.read(prev_offset - tail_start)
+                    ).hexdigest()
+                    tail_ok = actual_tail_hash == prev_tail_hash
+                if tail_ok:
+                    saved_acc = prev_cursor["acc"]
+                    for key, default_val in acc.items():
+                        acc[key] = saved_acc[key] if key in saved_acc else default_val
+                    offset = prev_offset
+
+            fh.seek(offset)
+            while True:
+                raw_line = fh.readline()
+                if not raw_line:
+                    break
+                if not raw_line.endswith(b"\n") and not allow_partial_eof:
+                    break
+                offset += len(raw_line)
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    _apply_transcript_row(acc, row)
+
+            tail_hash = ""
+            if offset > 0:
+                tail_start = max(0, offset - 256)
+                fh.seek(tail_start)
+                tail_hash = hashlib.sha256(fh.read(offset - tail_start)).hexdigest()
+    except OSError:
+        return TranscriptMetrics(), None
+
+    cursor = {
+        "version": CURSOR_VERSION,
+        "path": resolved_path,
+        "head_hash": head_hash,
+        "tail_hash": tail_hash,
+        "offset": offset,
+        "acc": acc,
+    }
+    return _metrics_from_accumulators(acc), cursor
+
+
+def parse_transcript(transcript_path: str) -> TranscriptMetrics:
+    """Parse Antigravity transcript.jsonl line-by-line into TranscriptMetrics."""
+    metrics, _ = parse_transcript_incremental(
+        transcript_path,
+        prev_cursor=None,
+        allow_partial_eof=True,
+    )
+    return metrics
 
 
 def _fmt_tokens_k(tokens: int) -> str:
@@ -239,8 +373,9 @@ def _detect_trigger(
         else "n/a"
     )
     turn_inv = max(invocation_num, metrics.invocations_in_turn)
+    warn_ctx, crit_ctx = resolve_context_thresholds(metrics.model, config)
 
-    if metrics.context_tokens >= int(config["critical_context_tokens"]):
+    if metrics.context_tokens >= crit_ctx:
         return (
             "CRITICAL_CTX",
             "CRITICAL",
@@ -250,7 +385,7 @@ def _detect_trigger(
             ),
         )
 
-    if metrics.context_tokens >= int(config["warn_context_tokens"]):
+    if metrics.context_tokens >= warn_ctx:
         return (
             "WARN_CTX",
             "WARN",
@@ -285,13 +420,18 @@ def _detect_trigger(
         and metrics.context_tokens >= 20000
         and metrics.latest_cache_hit_pct is not None
         and metrics.latest_cache_hit_pct < float(config["low_cache_hit_pct"])
+        and not metrics.model_switched
+        and not (
+            metrics.prev_cache_read_tokens > 0
+            and metrics.latest_cache_read_tokens >= metrics.prev_cache_read_tokens
+        )
     ):
         return (
             "CACHE_DROP",
             "WARN",
             (
-                f"[harness] cache_hit={cache_s}% (ctx={ctx_k}k). "
-                "Prefix cache thrashing detected; keep context append-only."
+                f"[harness] low cache_hit={cache_s}% (ctx={ctx_k}k). "
+                "Possible causes: cache TTL expiry, large new input, or prefix change; prefer append-only turns."
             ),
         )
 
@@ -417,13 +557,29 @@ def save_state(
     state: dict[str, Any],
     plugin_data_dir: str | None = None,
 ) -> None:
-    """Persist cooldown state for a conversation."""
+    """Persist per-conversation state atomically."""
     path = _state_file_path(conversation_id, plugin_data_dir)
+    tmp_path: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(state), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(json.dumps(state))
+            tmp.flush()
+        os.replace(tmp_path, path)
     except OSError:
-        pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def metrics_to_dict(metrics: TranscriptMetrics) -> dict[str, Any]:
