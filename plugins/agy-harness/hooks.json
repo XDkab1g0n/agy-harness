@@ -1,0 +1,11 @@
+{
+  "agy-harness-meter": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python hooks/pre_invocation.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

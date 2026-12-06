@@ -1,0 +1,431 @@
+"""Pure-stdlib telemetry parser and context/KV-cache guard for agy-harness."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+from typing import Any
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "warn_context_tokens": 80000,
+    "critical_context_tokens": 140000,
+    "low_cache_hit_pct": 50.0,
+    "high_invocations_in_turn": 12,
+    "consecutive_errors_warn": 2,
+    "cooldown_invocations": 4,
+    "ui_every_n": 3,
+}
+
+SEVERITY_RANK: dict[str, int] = {
+    "NONE": 0,
+    "INFO": 1,
+    "WARN": 2,
+    "CRITICAL": 3,
+}
+
+
+@dataclass(frozen=True)
+class TranscriptMetrics:
+    """Aggregated token, cache, error, and timing metrics from transcript.jsonl."""
+
+    context_tokens: int = 0
+    latest_input_tokens: int = 0
+    latest_cache_read_tokens: int = 0
+    latest_cache_hit_pct: float | None = None
+    total_uncached_input: int = 0
+    total_cache_read: int = 0
+    total_output: int = 0
+    overall_cache_hit_pct: float | None = None
+    invocations: int = 0
+    invocations_in_turn: int = 0
+    user_turns: int = 0
+    tool_calls: int = 0
+    consecutive_errors: int = 0
+    elapsed_sec: float = 0.0
+    model: str = ""
+
+
+@dataclass(frozen=True)
+class GuardDecision:
+    """Output decision for PreInvocation hook injection and state persistence."""
+
+    ui_markdown: str
+    model_message: str
+    alert_code: str | None
+    severity: str
+    next_state: dict[str, Any]
+    state_changed: bool
+
+
+def load_config(plugin_data_dir: str | None = None) -> dict[str, Any]:
+    """Load default config overlaid with optional PLUGIN_DATA, plugin, or repo config.json."""
+    cfg = dict(DEFAULT_CONFIG)
+    candidates: list[Path] = []
+    if plugin_data_dir:
+        candidates.append(Path(plugin_data_dir) / "config.json")
+    candidates.append(Path(__file__).resolve().parents[1] / "config.json")
+    candidates.append(
+        Path.home() / ".gemini" / "antigravity" / "scratch" / "agy-harness" / "config.json"
+    )
+    candidates.append(Path(__file__).resolve().parents[3] / "config.json")
+
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(raw, dict):
+            for key in DEFAULT_CONFIG:
+                if key in raw and raw[key] is not None:
+                    cfg[key] = raw[key]
+            break
+    return cfg
+
+
+def _parse_iso_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _as_int(value: Any) -> int:
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def parse_transcript(transcript_path: str) -> TranscriptMetrics:
+    """Parse Antigravity transcript.jsonl line-by-line into TranscriptMetrics."""
+    if not transcript_path:
+        return TranscriptMetrics()
+    path = Path(transcript_path)
+    if not path.is_file():
+        return TranscriptMetrics()
+
+    latest_input = 0
+    latest_cache_read = 0
+    total_uncached = 0
+    total_cache_read = 0
+    total_output = 0
+    invocations = 0
+    invocations_in_turn = 0
+    user_turns = 0
+    tool_calls = 0
+    consecutive_errors = 0
+    model = ""
+    first_ts: datetime | None = None
+    last_ts: datetime | None = None
+
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+
+                ts = _parse_iso_timestamp(row.get("created_at"))
+                if ts is not None:
+                    if first_ts is None:
+                        first_ts = ts
+                    last_ts = ts
+
+                row_type = row.get("type")
+                status = row.get("status")
+
+                if row_type == "USER_INPUT":
+                    user_turns += 1
+                    invocations_in_turn = 0
+                elif row_type == "PLANNER_RESPONSE":
+                    invocations += 1
+                    invocations_in_turn += 1
+                    in_tok = _as_int(row.get("input_tokens"))
+                    cache_tok = _as_int(row.get("cache_read_tokens"))
+                    out_tok = _as_int(row.get("output_tokens"))
+                    latest_input = in_tok
+                    latest_cache_read = cache_tok
+                    total_uncached += in_tok
+                    total_cache_read += cache_tok
+                    total_output += out_tok
+                    if isinstance(row.get("model"), str) and row["model"]:
+                        model = row["model"]
+                    calls = row.get("tool_calls")
+                    if isinstance(calls, list):
+                        tool_calls += len(calls)
+
+                if status == "ERROR":
+                    consecutive_errors += 1
+                elif status == "DONE" and row_type != "USER_INPUT":
+                    consecutive_errors = 0
+    except OSError:
+        return TranscriptMetrics()
+
+    context_tokens = latest_input + latest_cache_read
+    latest_cache_hit_pct = (
+        round((latest_cache_read / context_tokens) * 100.0, 1)
+        if context_tokens > 0
+        else None
+    )
+    total_in = total_uncached + total_cache_read
+    overall_cache_hit_pct = (
+        round((total_cache_read / total_in) * 100.0, 1) if total_in > 0 else None
+    )
+    elapsed_sec = (
+        max(0.0, (last_ts - first_ts).total_seconds())
+        if first_ts is not None and last_ts is not None
+        else 0.0
+    )
+
+    return TranscriptMetrics(
+        context_tokens=context_tokens,
+        latest_input_tokens=latest_input,
+        latest_cache_read_tokens=latest_cache_read,
+        latest_cache_hit_pct=latest_cache_hit_pct,
+        total_uncached_input=total_uncached,
+        total_cache_read=total_cache_read,
+        total_output=total_output,
+        overall_cache_hit_pct=overall_cache_hit_pct,
+        invocations=invocations,
+        invocations_in_turn=invocations_in_turn,
+        user_turns=user_turns,
+        tool_calls=tool_calls,
+        consecutive_errors=consecutive_errors,
+        elapsed_sec=elapsed_sec,
+        model=model,
+    )
+
+
+def _fmt_tokens_k(tokens: int) -> str:
+    return f"{tokens / 1000.0:.1f}k"
+
+
+def _fmt_duration(seconds: float) -> str:
+    total = int(round(max(0.0, seconds)))
+    mins, secs = divmod(total, 60)
+    hours, mins = divmod(mins, 60)
+    if hours > 0:
+        return f"{hours}h {mins}m"
+    if mins > 0:
+        return f"{mins}m {secs}s"
+    return f"{secs}s"
+
+
+def _detect_trigger(
+    metrics: TranscriptMetrics,
+    invocation_num: int,
+    config: dict[str, Any],
+) -> tuple[str | None, str, str]:
+    """Return (alert_code, severity, model_message) in priority order."""
+    ctx_k = f"{metrics.context_tokens / 1000.0:.1f}"
+    cache_s = (
+        f"{metrics.latest_cache_hit_pct:.1f}"
+        if metrics.latest_cache_hit_pct is not None
+        else "n/a"
+    )
+    turn_inv = max(invocation_num, metrics.invocations_in_turn)
+
+    if metrics.context_tokens >= int(config["critical_context_tokens"]):
+        return (
+            "CRITICAL_CTX",
+            "CRITICAL",
+            (
+                f"[harness] CRITICAL ctx={ctx_k}k (cache={cache_s}%). "
+                "Checkpoint concise state to disk and isolate/reset remaining work to prevent context rot."
+            ),
+        )
+
+    if metrics.context_tokens >= int(config["warn_context_tokens"]):
+        return (
+            "WARN_CTX",
+            "WARN",
+            (
+                f"[harness] ctx={ctx_k}k (cache={cache_s}%). "
+                "Attention budget tightening: isolate noisy subtasks or checkpoint state to disk."
+            ),
+        )
+
+    if metrics.consecutive_errors >= int(config["consecutive_errors_warn"]):
+        return (
+            "ERROR_LOOP",
+            "WARN",
+            (
+                f"[harness] {metrics.consecutive_errors} consecutive errors. "
+                "Stop repeating similar attempts; verify underlying assumptions directly."
+            ),
+        )
+
+    if turn_inv >= int(config["high_invocations_in_turn"]):
+        return (
+            "TURN_SPIN",
+            "WARN",
+            (
+                f"[harness] turn_inv={turn_inv} (tools={metrics.tool_calls}). "
+                "Batch operations in one script or isolate noisy exploration."
+            ),
+        )
+
+    if (
+        metrics.invocations >= 3
+        and metrics.context_tokens >= 20000
+        and metrics.latest_cache_hit_pct is not None
+        and metrics.latest_cache_hit_pct < float(config["low_cache_hit_pct"])
+    ):
+        return (
+            "CACHE_DROP",
+            "WARN",
+            (
+                f"[harness] cache_hit={cache_s}% (ctx={ctx_k}k). "
+                "Prefix cache thrashing detected; keep context append-only."
+            ),
+        )
+
+    return None, "NONE", ""
+
+
+def evaluate_guard(
+    metrics: TranscriptMetrics,
+    invocation_num: int,
+    config: dict[str, Any],
+    prev_state: dict[str, Any] | None = None,
+) -> GuardDecision:
+    """Evaluate telemetry thresholds, apply cooldown discipline, and format UI/model outputs."""
+    state = dict(prev_state or {})
+    step_counter = metrics.invocations if metrics.invocations > 0 else max(0, invocation_num)
+
+    raw_code, raw_severity, raw_msg = _detect_trigger(metrics, invocation_num, config)
+    emit_alert = False
+    cooldown = max(1, int(config["cooldown_invocations"]))
+
+    if raw_code is not None:
+        last_step = state.get("last_alert_step")
+        last_sev = str(state.get("last_alert_severity", "NONE"))
+        if not isinstance(last_step, int):
+            emit_alert = True
+        else:
+            escalated = SEVERITY_RANK.get(raw_severity, 0) > SEVERITY_RANK.get(last_sev, 0)
+            cooled_down = (step_counter - last_step) >= cooldown
+            if escalated or cooled_down:
+                emit_alert = True
+
+    active_code = raw_code if emit_alert else None
+    active_severity = raw_severity if emit_alert else "NONE"
+    model_message = raw_msg if emit_alert else ""
+
+    next_state = dict(state)
+    state_changed = False
+    if emit_alert:
+        next_state["last_alert_step"] = step_counter
+        next_state["last_alert_severity"] = active_severity
+        next_state["last_alert_code"] = active_code
+        state_changed = True
+
+    ui_every_n = max(1, int(config["ui_every_n"]))
+    show_ui = metrics.invocations > 0 and (
+        emit_alert or invocation_num <= 1 or (invocation_num % ui_every_n == 0)
+    )
+
+    ui_markdown = ""
+    if show_ui:
+        cache_str = (
+            f"{metrics.latest_cache_hit_pct:.1f}%"
+            if metrics.latest_cache_hit_pct is not None
+            else "n/a"
+        )
+        badge = (
+            f"`[meter]` ctx **{_fmt_tokens_k(metrics.context_tokens)}**"
+            f" · cache **{cache_str}**"
+            f" · inv **{metrics.invocations}**"
+            f" · tools **{metrics.tool_calls}**"
+            f" · **{_fmt_duration(metrics.elapsed_sec)}**"
+        )
+        if active_code == "CRITICAL_CTX":
+            badge += " · **CRITICAL_CTX** (`/handoff`)"
+        elif active_code in ("WARN_CTX", "TURN_SPIN"):
+            badge += f" · **{active_code}** (`/iso`)"
+        elif active_code:
+            badge += f" · **{active_code}**"
+        ui_markdown = badge
+
+    return GuardDecision(
+        ui_markdown=ui_markdown,
+        model_message=model_message,
+        alert_code=active_code,
+        severity=active_severity,
+        next_state=next_state,
+        state_changed=state_changed,
+    )
+
+
+def build_hook_response(decision: GuardDecision) -> dict[str, Any]:
+    """Build Antigravity PreInvocation JSON response; returns {} when silent."""
+    if not decision.ui_markdown and not decision.model_message:
+        return {}
+    return {
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": decision.model_message,
+                    "metadata": {
+                        "user_markdown": decision.ui_markdown,
+                    },
+                }
+            }
+        ]
+    }
+
+
+def _state_file_path(conversation_id: str, plugin_data_dir: str | None = None) -> Path:
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", conversation_id or "default")
+    base = (
+        Path(plugin_data_dir) / "state"
+        if plugin_data_dir
+        else Path(tempfile.gettempdir()) / "agy-harness-state"
+    )
+    return base / f"{safe_id}.json"
+
+
+def load_state(conversation_id: str, plugin_data_dir: str | None = None) -> dict[str, Any]:
+    """Load persisted cooldown state for a conversation."""
+    path = _state_file_path(conversation_id, plugin_data_dir)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(
+    conversation_id: str,
+    state: dict[str, Any],
+    plugin_data_dir: str | None = None,
+) -> None:
+    """Persist cooldown state for a conversation."""
+    path = _state_file_path(conversation_id, plugin_data_dir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def metrics_to_dict(metrics: TranscriptMetrics) -> dict[str, Any]:
+    """Serialize TranscriptMetrics for diagnostics or tests."""
+    return asdict(metrics)

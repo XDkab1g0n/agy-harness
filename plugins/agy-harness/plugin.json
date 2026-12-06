@@ -1,0 +1,13 @@
+{
+  "name": "agy-harness",
+  "displayName": "AGY Harness",
+  "description": "Minimalist outer-orchestration harness: zero-noise context/KV-cache telemetry guard and /iso, /handoff, /relay shortcuts.",
+  "version": "0.2.0",
+  "author": "XDkab1g0n",
+  "repository": "https://github.com/XDkab1g0n/agy-harness",
+  "suggestedPrompts": [
+    "/iso Explore where auth tokens are validated and summarize only key file paths",
+    "/handoff Checkpoint progress to .harness/state.md and open a fresh session",
+    "/relay Plan and implement this multi-step feature with local test verification"
+  ]
+}

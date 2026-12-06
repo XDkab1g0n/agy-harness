@@ -1,0 +1,21 @@
+{
+  "state_file": "../.harness/state.md",
+  "max_state_bytes": 12000,
+  "poll_interval_sec": 3,
+  "phases": [
+    {
+      "name": "explore",
+      "model": "flash",
+      "timeout_sec": 180,
+      "prompt": "Inspect the target repository structure and write a concise architectural map + implementation checklist into state.md."
+    },
+    {
+      "name": "implement-and-test",
+      "model": "pro",
+      "timeout_sec": 300,
+      "prompt": "Implement the planned change cleanly using prior state.md, run tests, and update state.md with verified results.",
+      "verify_cmd": "python -m unittest discover -s tests -v",
+      "max_retries": 1
+    }
+  ]
+}

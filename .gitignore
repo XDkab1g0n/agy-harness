@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+.harness/
+config.json
+.pytest_cache/
