@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AGY Meter</title>
+  <script src="/preload.js"></script>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: var(--background, #f6f7f9);
+      --fg: var(--foreground, #15181e);
+      --card-bg: var(--card, #ffffff);
+      --muted-bg: var(--muted, #eceef2);
+      --muted-fg: var(--muted-foreground, #5f6673);
+      --border-col: var(--border, rgba(21, 24, 30, 0.12));
+      --ok: #16a34a;
+      --warn: #d97706;
+      --crit: #dc2626;
+      --accent: #2563eb;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      --sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+    }
+    :root.dark {
+      --bg: var(--background, #111318);
+      --fg: var(--foreground, #e8eaed);
+      --card-bg: var(--card, #191c23);
+      --muted-bg: var(--muted, #222631);
+      --muted-fg: var(--muted-foreground, #9aa2b1);
+      --border-col: var(--border, rgba(255, 255, 255, 0.12));
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --crit: #ef4444;
+      --accent: #60a5fa;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not(.light) {
+        --bg: var(--background, #111318);
+        --fg: var(--foreground, #e8eaed);
+        --card-bg: var(--card, #191c23);
+        --muted-bg: var(--muted, #222631);
+        --muted-fg: var(--muted-foreground, #9aa2b1);
+        --border-col: var(--border, rgba(255, 255, 255, 0.12));
+        --ok: #22c55e;
+        --warn: #f59e0b;
+        --crit: #ef4444;
+        --accent: #60a5fa;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--sans);
+      font-size: 12.5px;
+      line-height: 1.45;
+    }
+    .wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-width: 560px;
+      margin: 0 auto;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .title-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--ok);
+      flex-shrink: 0;
+    }
+    .dot.WARN { background: var(--warn); }
+    .dot.CRITICAL { background: var(--crit); }
+    .dot.STALE { background: var(--muted-fg); }
+    h1 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .badge {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      padding: 2px 6px;
+      border-radius: 999px;
+      background: var(--muted-bg);
+      color: var(--muted-fg);
+      border: 1px solid var(--border-col);
+      max-width: 190px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .conv-bar {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    select, button {
+      font-family: var(--sans);
+      font-size: 11.5px;
+      color: var(--fg);
+      background: var(--card-bg);
+      border: 1px solid var(--border-col);
+      border-radius: 6px;
+      padding: 4px 8px;
+    }
+    select {
+      flex: 1;
+      min-width: 0;
+      font-family: var(--mono);
+    }
+    button {
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    button:hover {
+      background: var(--muted-bg);
+    }
+    .card {
+      background: var(--card-bg);
+      border: 1px solid var(--border-col);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .bar-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-bottom: 6px;
+      font-size: 11.5px;
+    }
+    .bar-title {
+      font-weight: 600;
+    }
+    .bar-nums {
+      font-family: var(--mono);
+      color: var(--muted-fg);
+      font-size: 11px;
+    }
+    .track {
+      position: relative;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--muted-bg);
+      overflow: visible;
+    }
+    .fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: var(--ok);
+      transition: width 180ms ease;
+    }
+    .fill.WARN { background: var(--warn); }
+    .fill.CRITICAL { background: var(--crit); }
+    .warn-tick {
+      position: absolute;
+      top: -2px;
+      bottom: -2px;
+      width: 2px;
+      background: var(--warn);
+      opacity: 0.85;
+      border-radius: 1px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .metric {
+      background: var(--card-bg);
+      border: 1px solid var(--border-col);
+      border-radius: 8px;
+      padding: 9px 11px;
+    }
+    .metric-label {
+      font-size: 11px;
+      color: var(--muted-fg);
+      margin-bottom: 2px;
+    }
+    .metric-val {
+      font-family: var(--mono);
+      font-size: 16px;
+      font-weight: 600;
+    }
+    .metric-sub {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--muted-fg);
+      margin-top: 2px;
+    }
+    .breakdown {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px 12px;
+      font-size: 11.5px;
+    }
+    .kv {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .kv span:first-child { color: var(--muted-fg); }
+    .kv span:last-child { font-family: var(--mono); font-weight: 500; }
+    .alert-card {
+      border-radius: 8px;
+      padding: 8px 11px;
+      border: 1px solid var(--warn);
+      background: rgba(217, 119, 6, 0.10);
+      font-size: 11.5px;
+      display: none;
+    }
+    .alert-card.CRITICAL {
+      border-color: var(--crit);
+      background: rgba(220, 38, 38, 0.12);
+    }
+    .alert-card.visible { display: block; }
+    .alert-head {
+      font-family: var(--mono);
+      font-weight: 600;
+      margin-bottom: 2px;
+    }
+    .footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      color: var(--muted-fg);
+      font-size: 11px;
+      font-family: var(--mono);
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div class="title-row">
+        <span id="status-dot" class="dot" title="Status"></span>
+        <h1>AGY Meter</h1>
+      </div>
+      <span id="model-badge" class="badge" title="Active model">model: -</span>
+    </div>
+
+    <div class="conv-bar">
+      <select id="conv-select" aria-label="Conversation">
+        <option value="">Auto (current)</option>
+      </select>
+      <button id="refresh-btn" type="button">Refresh</button>
+    </div>
+
+    <div class="card">
+      <div class="bar-head">
+        <span class="bar-title">Context Window</span>
+        <span id="ctx-ratio" class="bar-nums">0.0k / 140.0k</span>
+      </div>
+      <div class="track">
+        <div id="ctx-fill" class="fill"></div>
+        <div id="warn-tick" class="warn-tick" title="Warning threshold"></div>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="metric">
+        <div class="metric-label">Context</div>
+        <div id="m-ctx" class="metric-val">-</div>
+        <div id="m-ctx-sub" class="metric-sub">warn - / crit -</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Cache Hit</div>
+        <div id="m-cache" class="metric-val">-</div>
+        <div id="m-cache-sub" class="metric-sub">overall -</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Invocations</div>
+        <div id="m-inv" class="metric-val">-</div>
+        <div id="m-inv-sub" class="metric-sub">turn_inv - · turns -</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Tools &amp; Time</div>
+        <div id="m-tools" class="metric-val">-</div>
+        <div id="m-time" class="metric-sub">elapsed -</div>
+      </div>
+    </div>
+
+    <div class="card breakdown">
+      <div class="kv"><span>Uncached In</span><span id="b-uncached">-</span></div>
+      <div class="kv"><span>Cache Read</span><span id="b-cacheread">-</span></div>
+      <div class="kv"><span>Total Out</span><span id="b-out">-</span></div>
+      <div class="kv"><span>Consec. Errors</span><span id="b-err">-</span></div>
+    </div>
+
+    <div id="alert-card" class="alert-card">
+      <div id="alert-title" class="alert-head"></div>
+      <div id="alert-sub"></div>
+    </div>
+
+    <div class="footer">
+      <span id="conv-id-label">conv: -</span>
+      <span id="updated-label">waiting...</span>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const $ = (id) => document.getElementById(id);
+      const rawSearch =
+        (typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string' &&
+          window.__ANTIGRAVITY_SIDECAR_SEARCH__) ||
+        location.search;
+      const params = new URLSearchParams(rawSearch);
+      let userSelectedConv = '';
+
+      function syncScheme() {
+        const probe = document.createElement('span');
+        probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--background, #f6f7f9)';
+        document.documentElement.appendChild(probe);
+        const c = getComputedStyle(probe).color;
+        probe.remove();
+        const m = c.match(/\d+/g);
+        if (!m || m.length < 3) return;
+        const [r, g, b] = m.map(Number);
+        const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+        document.documentElement.classList.toggle('dark', lum < 0.5);
+        document.documentElement.classList.toggle('light', lum >= 0.5);
+      }
+
+      function currentConv() {
+        return userSelectedConv || window.sidecar?.conversationId || params.get('conversationId') || '';
+      }
+
+      function fmtK(tokens) {
+        return (Number(tokens || 0) / 1000).toFixed(1) + 'k';
+      }
+
+      function fmtDur(seconds) {
+        const total = Math.max(0, Math.round(Number(seconds || 0)));
+        const h = Math.floor(total / 3600);
+        const m = Math.floor((total % 3600) / 60);
+        const s = total % 60;
+        if (h > 0) return `${h}h ${m}m`;
+        if (m > 0) return `${m}m ${s}s`;
+        return `${s}s`;
+      }
+
+      function fmtInt(n) {
+        return Number(n || 0).toLocaleString();
+      }
+
+      function updateSelect(recent, activeId) {
+        const sel = $('conv-select');
+        const currentVal = userSelectedConv || '';
+        const list = Array.isArray(recent) ? recent : [];
+        const existingIds = new Set(list.map((x) => x.id));
+        if (activeId && !existingIds.has(activeId)) {
+          list.unshift({ id: activeId });
+        }
+        sel.innerHTML = '';
+        const autoOpt = document.createElement('option');
+        autoOpt.value = '';
+        autoOpt.textContent = activeId ? `Auto (${activeId.slice(0, 8)}...)` : 'Auto (latest)';
+        sel.appendChild(autoOpt);
+        for (const item of list) {
+          const opt = document.createElement('option');
+          opt.value = item.id;
+          opt.textContent = item.id;
+          sel.appendChild(opt);
+        }
+        sel.value = currentVal;
+      }
+
+      function render(data) {
+        const metrics = data.metrics || {};
+        const thr = data.thresholds || {};
+        const alert = data.alert || {};
+        const status = data.status || 'OK';
+
+        $('status-dot').className = `dot ${status}`;
+        $('model-badge').textContent = metrics.model ? metrics.model : 'model: -';
+        $('model-badge').title = metrics.model || 'Unknown model';
+
+        const ctx = Number(metrics.context_tokens || 0);
+        const warn = Math.max(1, Number(thr.warn_context_tokens || 80000));
+        const crit = Math.max(warn + 1, Number(thr.critical_context_tokens || 140000));
+        const pct = Math.min(100, Math.max(0, (ctx / crit) * 100));
+        const warnPct = Math.min(100, Math.max(0, (warn / crit) * 100));
+
+        $('ctx-ratio').textContent = `${fmtK(ctx)} / ${fmtK(crit)}`;
+        const fill = $('ctx-fill');
+        fill.style.width = `${pct.toFixed(1)}%`;
+        fill.className = `fill ${status}`;
+        $('warn-tick').style.left = `${warnPct.toFixed(1)}%`;
+
+        $('m-ctx').textContent = fmtK(ctx);
+        $('m-ctx-sub').textContent = `warn ${fmtK(warn)} / crit ${fmtK(crit)}`;
+
+        const hit = metrics.latest_cache_hit_pct;
+        const overallHit = metrics.overall_cache_hit_pct;
+        $('m-cache').textContent = hit == null ? 'n/a' : `${Number(hit).toFixed(1)}%`;
+        $('m-cache-sub').textContent =
+          overallHit == null ? 'overall n/a' : `overall ${Number(overallHit).toFixed(1)}%`;
+
+        $('m-inv').textContent = String(metrics.invocations ?? 0);
+        $('m-inv-sub').textContent =
+          `turn_inv ${metrics.invocations_in_turn ?? 0} · turns ${metrics.user_turns ?? 0}`;
+
+        $('m-tools').textContent = `${metrics.tool_calls ?? 0} tools`;
+        $('m-time').textContent = `elapsed ${fmtDur(metrics.elapsed_sec)}`;
+
+        $('b-uncached').textContent = fmtInt(metrics.total_uncached_input);
+        $('b-cacheread').textContent = fmtInt(metrics.total_cache_read);
+        $('b-out').textContent = fmtInt(metrics.total_output);
+        $('b-err').textContent = String(metrics.consecutive_errors ?? 0);
+
+        const alertCard = $('alert-card');
+        if (alert.code) {
+          alertCard.className = `alert-card visible ${alert.severity === 'CRITICAL' ? 'CRITICAL' : ''}`;
+          $('alert-title').textContent = `[${alert.severity || 'WARN'}] ${alert.code}`;
+          $('alert-sub').textContent =
+            alert.step != null ? `Last triggered at invocation #${alert.step}` : 'Live threshold tripped';
+        } else {
+          alertCard.className = 'alert-card';
+        }
+
+        updateSelect(data.recentConversations, data.conversationId);
+        $('conv-id-label').textContent = data.conversationId
+          ? `conv: ${data.conversationId.slice(0, 12)}`
+          : 'conv: none';
+        $('updated-label').textContent = new Date().toLocaleTimeString();
+      }
+
+      async function poll() {
+        const conv = currentConv();
+        const url = `/api/meter${conv ? `?conversationId=${encodeURIComponent(conv)}` : ''}`;
+        const f = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
+        try {
+          const res = await f(url, { method: 'GET' });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          if (!data.ok) throw new Error(data.error || 'Error');
+          render(data);
+        } catch (err) {
+          $('status-dot').className = 'dot STALE';
+          $('updated-label').textContent = `retry (${err.message})`;
+        }
+      }
+
+      let timer = null;
+      function schedule() {
+        if (timer) clearInterval(timer);
+        timer = setInterval(poll, document.hidden ? 10000 : 2000);
+      }
+
+      $('conv-select').addEventListener('change', (e) => {
+        userSelectedConv = e.target.value || '';
+        poll();
+      });
+      $('refresh-btn').addEventListener('click', poll);
+      document.addEventListener('visibilitychange', () => {
+        schedule();
+        if (!document.hidden) poll();
+      });
+
+      syncScheme();
+      poll();
+      schedule();
+    })();
+  </script>
+</body>
+</html>

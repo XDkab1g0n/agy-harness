@@ -2,14 +2,15 @@
 
 Minimalist, zero-dependency (Python 3 stdlib) outer-orchestration harness for **Google Antigravity**.
 
-## Quick Reference (4 Scenarios)
+## Quick Reference (5 Scenarios)
 
 | Scenario | How to use | What happens |
 | --- | --- | --- |
-| 1. Daily chat | *(Automatic)* | `PreInvocation` stays silent (`{}`) on normal invocations for zero KV-cache noise and injects a compact `[harness]` alert when thresholds trip (optional UI meter via `emit_user_markdown: true`). |
-| 2. Noisy exploration / debugging | `/iso <task>` | Runs `workflows/isolate.py` in clean sub-context(s), returns compact JSON only. |
-| 3. Context full (`CRITICAL_CTX`) | `/handoff` | Writes `.harness/state.md` and opens a fresh session via `runner/handoff.py`. |
-| 4. Multi-phase long task | `/relay <goal>` | Generates `.harness/plan.json`, previews `--dry-run`, and runs `phase_runner.py`. |
+| 1. Daily chat | *(Automatic)* | `PreInvocation` stays silent (`{}`) on normal invocations for zero KV-cache noise and injects a compact `[harness]` alert when thresholds trip (optional inline UI meter via `emit_user_markdown: true`). |
+| 2. Live telemetry dashboard | Open **AGY Meter** Side Pane | Native Antigravity Sidecar UI (`sidecar://agy-harness/meter/`) polls `/api/meter` every 2s for live context, KV-cache, tool/invocation, and alert telemetry with zero context cost. |
+| 3. Noisy exploration / debugging | `/iso <task>` | Runs `workflows/isolate.py` in clean sub-context(s), returns compact JSON only. |
+| 4. Context full (`CRITICAL_CTX`) | `/handoff` | Writes `.harness/state.md` and opens a fresh session via `runner/handoff.py`. |
+| 5. Multi-phase long task | `/relay <goal>` | Generates `.harness/plan.json`, previews `--dry-run`, and runs `phase_runner.py`. |
 
 ## Architecture (Hybrid A + B)
 
@@ -27,6 +28,11 @@ Minimalist, zero-dependency (Python 3 stdlib) outer-orchestration harness for **
 3. **Cross-Session Phase Runner (`runner/phase_runner.py`)**
    - External Python orchestrator driving Antigravity's `ConversationService` (`CreateConversation` / `GetConversation` / `UpdateConversation`).
    - Runs multi-phase workflows in **fresh conversations** (true context reset) linked by a UTF-8 safe head+tail bounded `state.md` handoff, handoff-update verification on `RUN_STATE_IDLE`, `timed-out` tagging on timeout, and local deterministic `verify_cmd` checks with process-tree timeout termination (`verify_timeout_sec`).
+
+4. **AGY Meter Sidecar UI Panel (`plugins/agy-harness/sidecars/meter/`)**
+   - `sidecar.json` registers a native Antigravity Auxiliary Pane (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) running `python server.py` with `restart_policy: "always"`.
+   - `server.py` runs a zero-dependency `ThreadingHTTPServer` exposing `/`, `/preload.js`, `/health`, and `/api/meter`, reusing `hooks/meter_core.py` incremental transcript parsing, model-aware thresholds, and trigger detection.
+   - `index.html` provides a self-contained light/dark dashboard (polling `/api/meter` every 2s, 10s when hidden) with conversation selector (`Auto` or recent conversations), context progress bar with warning tick, KV-cache hit rates, invocation/turn/tool/elapsed metrics, token breakdown, and active alert banner—with zero impact on model context or KV cache.
 
 ## Installation & Sync
 
@@ -72,6 +78,17 @@ python runner/phase_runner.py --plan runner/example_plan.json --work-dir .
 ```
 
 Optional per-phase fields: `verify_timeout_sec` (default `120.0`), `require_state_update` (defaults to `true` when `verify_cmd` is omitted, `false` otherwise).
+
+## AGY Meter Sidecar Usage
+
+Once synced via `python scripts/install_plugin.py`, Antigravity's Language Server discovers `sidecars/meter/sidecar.json` and launches **AGY Meter** automatically in the Side Pane (`sidecar://agy-harness/meter/`).
+
+For standalone local testing outside Antigravity:
+```powershell
+python plugins/agy-harness/sidecars/meter/server.py
+```
+- Binds `127.0.0.1:$ANTIGRAVITY_SIDECAR_WEB_PORT` (default `8000`).
+- Routes: `/` (`index.html`), `/preload.js`, `/health`, and `/api/meter` (optional `?conversationId=<id>`, otherwise uses `ANTIGRAVITY_CONVERSATION_ID` or the newest local conversation).
 
 ## Testing
 

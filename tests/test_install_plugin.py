@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -42,6 +43,43 @@ class TestInstallPlugin(unittest.TestCase):
             rc = main(["--target", str(target), "--uninstall"])
             self.assertEqual(rc, 0)
             self.assertFalse(target.exists())
+
+    def test_resync_succeeds_in_place_while_sidecar_holds_cwd_and_prunes_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "agy-harness"
+            install_plugin(target=target)
+
+            stale_dir = target / "obsolete_dir"
+            stale_dir.mkdir(parents=True, exist_ok=True)
+            stale_file = stale_dir / "old.txt"
+            stale_file.write_text("stale", encoding="utf-8")
+
+            sidecar_dir = target / "sidecars" / "meter"
+            self.assertTrue(sidecar_dir.is_dir())
+            (target / "plugin.json").write_text('{"version": "0.0.0"}', encoding="utf-8")
+
+            # Hold CWD inside sidecars/meter (on Windows this locks the directory against rmdir)
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.stdin.read()"],
+                cwd=str(sidecar_dir),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                install_plugin(target=target)
+                self.assertFalse(stale_file.exists())
+                self.assertFalse(stale_dir.exists())
+                self.assertIn('"0.4.0"', (target / "plugin.json").read_text(encoding="utf-8"))
+                self.assertTrue((sidecar_dir / "server.py").is_file())
+            finally:
+                if proc.stdin:
+                    proc.stdin.close()
+                proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
 
 
 if __name__ == "__main__":
