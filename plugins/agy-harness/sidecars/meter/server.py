@@ -95,11 +95,13 @@ def _list_recent_conversations(
                 if not item.is_dir() or item.name.startswith("."):
                     continue
                 cid = item.name
-                if not _is_valid_conv_id(cid) or cid in entries:
+                if not _is_valid_conv_id(cid):
                     continue
-                if _find_transcript(app_data_dir, cid) is not None:
+                transcript = _find_transcript(app_data_dir, cid)
+                if transcript is not None:
                     try:
-                        entries[cid] = item.stat().st_mtime
+                        t_mtime = transcript.stat().st_mtime
+                        entries[cid] = max(entries.get(cid, 0.0), t_mtime)
                     except OSError:
                         continue
         except OSError:
@@ -205,11 +207,18 @@ def collect_meter_snapshot(
             "consecutive_errors_warn": int(config["consecutive_errors_warn"]),
         },
         "alert": {
-            "code": state.get("last_alert_code") or live_code,
-            "severity": state.get("last_alert_severity") or (live_severity if live_code else "NONE"),
-            "step": state.get("last_alert_step"),
+            "code": live_code,
+            "severity": live_severity if live_code else "NONE",
+            "step": (
+                state.get("last_alert_step")
+                if (live_code and state.get("last_alert_code") == live_code)
+                else None
+            ),
             "liveCode": live_code,
             "liveSeverity": live_severity,
+            "lastCode": state.get("last_alert_code"),
+            "lastSeverity": state.get("last_alert_severity"),
+            "lastStep": state.get("last_alert_step"),
         },
         "recentConversations": recent,
         "updatedAt": datetime.now(timezone.utc).isoformat(),
@@ -222,6 +231,27 @@ def _read_preload_js(app_data_dir: Path) -> bytes:
         return preload_path.read_bytes()
     except OSError:
         return b"// Antigravity sidecar preload stub\n"
+
+
+def _allowed_cors_origin(origin: str | None) -> str | None:
+    """Allow local Antigravity sidecar, webview, and localhost origins only."""
+    if not isinstance(origin, str):
+        return None
+    origin = origin.strip()
+    if not origin:
+        return None
+    if origin == "null" or origin.startswith(("sidecar://", "vscode-webview://")):
+        return origin
+    parsed = urlparse(origin)
+    if (
+        parsed.scheme in ("http", "https")
+        and parsed.hostname in ("127.0.0.1", "localhost")
+        and not parsed.username
+        and not parsed.password
+        and parsed.path in ("", "/")
+    ):
+        return origin
+    return None
 
 
 def create_server(
@@ -253,7 +283,10 @@ def create_server(
             return
 
         def _write_cors_headers(self) -> None:
-            self.send_header("Access-Control-Allow-Origin", "*")
+            origin = _allowed_cors_origin(self.headers.get("Origin"))
+            if origin is not None:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Sidecar-Token")
 

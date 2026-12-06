@@ -101,7 +101,7 @@ class TestMeterCore(unittest.TestCase):
             self.assertEqual(m.total_output, 500)
             self.assertEqual(m.overall_cache_hit_pct, 60.0)
             self.assertEqual(m.tool_calls, 3)
-            self.assertEqual(m.consecutive_errors, 2)
+            self.assertEqual(m.consecutive_errors, 3)
             self.assertAlmostEqual(m.elapsed_sec, 90.0)
             self.assertEqual(m.model, "gemini-4-neon-high")
 
@@ -456,6 +456,101 @@ class TestMeterCore(unittest.TestCase):
         self.assertEqual(d_drop.alert_code, "CACHE_DROP")
         self.assertNotIn("Prefix cache thrashing detected", d_drop.model_message)
         self.assertIn("Possible causes:", d_drop.model_message)
+
+    def test_error_loop_tracks_errors_across_planner_responses_and_nonzero_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "transcript.jsonl"
+            _write_jsonl(
+                p,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-06T10:00:00Z"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-06T10:00:05Z", "input_tokens": 5000, "cache_read_tokens": 0, "output_tokens": 50},
+                    {"step_index": 2, "type": "GENERIC", "status": "ERROR", "created_at": "2026-12-06T10:00:06Z"},
+                    {"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-06T10:00:10Z", "input_tokens": 1000, "cache_read_tokens": 5000, "output_tokens": 50},
+                    {
+                        "step_index": 4,
+                        "type": "GENERIC",
+                        "status": "DONE",
+                        "created_at": "2026-12-06T10:00:12Z",
+                        "content": "Created At: 2026-12-06T10:00:12Z\nCommand exited with code 1.\n\nCommand output:\nboom\n",
+                    },
+                ],
+            )
+            m_err = parse_transcript(str(p))
+            self.assertEqual(m_err.consecutive_errors, 2)
+            d_err = evaluate_guard(m_err, invocation_num=2, config=DEFAULT_CONFIG)
+            self.assertEqual(d_err.alert_code, "ERROR_LOOP")
+
+            # Reading a file containing 'Command exited with code 1' must NOT increment errors,
+            # and a successful GENERIC DONE row resets consecutive_errors to 0.
+            with p.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 5,
+                            "type": "GENERIC",
+                            "status": "DONE",
+                            "created_at": "2026-12-06T10:00:15Z",
+                            "content": "Created At: 2026-12-06T10:00:15Z\nShowing lines 1-2 of 2\nCommand output:\nCommand exited with code 1.\n",
+                        }
+                    )
+                    + "\n"
+                )
+            m_ok = parse_transcript(str(p))
+            self.assertEqual(m_ok.consecutive_errors, 0)
+
+            # USER_INPUT also resets consecutive_errors across turns
+            _write_jsonl(
+                p,
+                [
+                    {"step_index": 0, "type": "GENERIC", "status": "ERROR", "created_at": "2026-12-06T10:00:00Z"},
+                    {"step_index": 1, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-06T10:00:10Z"},
+                ],
+            )
+            self.assertEqual(parse_transcript(str(p)).consecutive_errors, 0)
+
+    def test_evaluate_guard_clears_alert_state_on_recovery(self) -> None:
+        cfg = dict(DEFAULT_CONFIG, cooldown_invocations=4)
+        tripped = evaluate_guard(
+            TranscriptMetrics(context_tokens=30000, latest_cache_hit_pct=85.0, invocations=3, consecutive_errors=2),
+            invocation_num=2,
+            config=cfg,
+            prev_state={},
+        )
+        self.assertEqual(tripped.alert_code, "ERROR_LOOP")
+        self.assertEqual(tripped.next_state.get("last_alert_code"), "ERROR_LOOP")
+
+        recovered = evaluate_guard(
+            TranscriptMetrics(context_tokens=32000, latest_cache_hit_pct=85.0, invocations=4, consecutive_errors=0),
+            invocation_num=3,
+            config=cfg,
+            prev_state=tripped.next_state,
+        )
+        self.assertIsNone(recovered.alert_code)
+        self.assertTrue(recovered.state_changed)
+        self.assertNotIn("last_alert_code", recovered.next_state)
+        self.assertNotIn("last_alert_severity", recovered.next_state)
+        self.assertNotIn("last_alert_step", recovered.next_state)
+
+        # Subsequent recurrence fires immediately instead of being blocked by stale cooldown
+        re_tripped = evaluate_guard(
+            TranscriptMetrics(context_tokens=33000, latest_cache_hit_pct=85.0, invocations=5, consecutive_errors=2),
+            invocation_num=4,
+            config=cfg,
+            prev_state=recovered.next_state,
+        )
+        self.assertEqual(re_tripped.alert_code, "ERROR_LOOP")
+
+    def test_default_model_thresholds_and_load_config_isolation(self) -> None:
+        self.assertEqual(resolve_context_thresholds("gemini-4-neon-high", DEFAULT_CONFIG), (120000, 200000))
+        self.assertEqual(resolve_context_thresholds("claude-sonnet-4", DEFAULT_CONFIG), (80000, 140000))
+        self.assertEqual(resolve_context_thresholds("gpt-4o", DEFAULT_CONFIG), (70000, 110000))
+        self.assertEqual(resolve_context_thresholds("unknown-model", DEFAULT_CONFIG), (80000, 140000))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(tmp)
+            cfg["model_thresholds"]["gemini"]["warn_context_tokens"] = 999
+            self.assertEqual(DEFAULT_CONFIG["model_thresholds"]["gemini"]["warn_context_tokens"], 120000)
 
 
 if __name__ == "__main__":

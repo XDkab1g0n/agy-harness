@@ -13,7 +13,7 @@ import re
 import tempfile
 from typing import Any
 
-CURSOR_VERSION = 1
+CURSOR_VERSION = 2
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "warn_context_tokens": 80000,
@@ -24,7 +24,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "cooldown_invocations": 4,
     "ui_every_n": 3,
     "emit_user_markdown": False,
-    "model_thresholds": {},
+    "model_thresholds": {
+        "gemini": {"warn_context_tokens": 120000, "critical_context_tokens": 200000},
+        "claude": {"warn_context_tokens": 80000, "critical_context_tokens": 140000},
+        "gpt-4o": {"warn_context_tokens": 70000, "critical_context_tokens": 110000},
+    },
 }
 
 SEVERITY_RANK: dict[str, int] = {
@@ -73,6 +77,9 @@ class GuardDecision:
 def load_config(plugin_data_dir: str | None = None) -> dict[str, Any]:
     """Load default config overlaid with optional PLUGIN_DATA, plugin, or repo config.json."""
     cfg = dict(DEFAULT_CONFIG)
+    cfg["model_thresholds"] = {
+        k: dict(v) for k, v in DEFAULT_CONFIG["model_thresholds"].items()
+    }
     candidates: list[Path] = []
     if plugin_data_dir:
         candidates.append(Path(plugin_data_dir) / "config.json")
@@ -80,7 +87,11 @@ def load_config(plugin_data_dir: str | None = None) -> dict[str, Any]:
     candidates.append(
         Path.home() / ".gemini" / "antigravity" / "scratch" / "agy-harness" / "config.json"
     )
-    candidates.append(Path(__file__).resolve().parents[3] / "config.json")
+    repo_root = Path(__file__).resolve().parents[3]
+    if (repo_root / "config.example.json").is_file() or (
+        repo_root / "scripts" / "install_plugin.py"
+    ).is_file():
+        candidates.append(repo_root / "config.json")
 
     for path in candidates:
         if not path.is_file():
@@ -94,7 +105,11 @@ def load_config(plugin_data_dir: str | None = None) -> dict[str, Any]:
                 if key in raw and raw[key] is not None:
                     if key == "model_thresholds":
                         if isinstance(raw[key], dict):
-                            cfg[key] = dict(raw[key])
+                            cfg[key] = {
+                                str(k): dict(v)
+                                for k, v in raw[key].items()
+                                if isinstance(v, dict)
+                            }
                     elif key == "emit_user_markdown":
                         if isinstance(raw[key], bool):
                             cfg[key] = raw[key]
@@ -168,6 +183,20 @@ def _new_accumulators() -> dict[str, Any]:
     }
 
 
+_NONZERO_EXIT_RE = re.compile(r"(?m)^Command exited with code [1-9]\d*\.?$")
+
+
+def _is_nonzero_command_exit(row: dict[str, Any]) -> bool:
+    """Detect non-zero exit codes in GENERIC command output headers without scanning user stdout/files."""
+    if row.get("type") != "GENERIC":
+        return False
+    content = row.get("content")
+    if not isinstance(content, str) or not content.startswith("Created At: "):
+        return False
+    header = content.split("\nCommand output:", 1)[0][:600]
+    return bool(_NONZERO_EXIT_RE.search(header))
+
+
 def _apply_transcript_row(acc: dict[str, Any], row: dict[str, Any]) -> None:
     ts = _parse_iso_timestamp(row.get("created_at"))
     if ts is not None:
@@ -182,6 +211,7 @@ def _apply_transcript_row(acc: dict[str, Any], row: dict[str, Any]) -> None:
     if row_type == "USER_INPUT":
         acc["user_turns"] += 1
         acc["invocations_in_turn"] = 0
+        acc["consecutive_errors"] = 0
     elif row_type == "PLANNER_RESPONSE":
         acc["invocations"] += 1
         acc["invocations_in_turn"] += 1
@@ -205,9 +235,13 @@ def _apply_transcript_row(acc: dict[str, Any], row: dict[str, Any]) -> None:
         if isinstance(calls, list):
             acc["tool_calls"] += len(calls)
 
-    if status == "ERROR":
+    if status == "ERROR" or _is_nonzero_command_exit(row):
         acc["consecutive_errors"] += 1
-    elif status == "DONE" and row_type != "USER_INPUT":
+    elif status == "DONE" and row_type not in (
+        "USER_INPUT",
+        "PLANNER_RESPONSE",
+        "SYSTEM_MESSAGE",
+    ):
         acc["consecutive_errors"] = 0
 
 
@@ -473,7 +507,12 @@ def evaluate_guard(
 
     next_state = dict(state)
     state_changed = False
-    if emit_alert:
+    if raw_code is None:
+        for alert_key in ("last_alert_step", "last_alert_severity", "last_alert_code"):
+            if alert_key in next_state:
+                del next_state[alert_key]
+                state_changed = True
+    elif emit_alert:
         next_state["last_alert_step"] = step_counter
         next_state["last_alert_severity"] = active_severity
         next_state["last_alert_code"] = active_code

@@ -24,6 +24,7 @@ DEFAULT_TIMEOUT_SEC = 300.0
 DEFAULT_VERIFY_TIMEOUT_SEC = 120.0
 DEFAULT_MAX_RETRIES = 1
 FAILURE_TAIL_LINES = 40
+VALID_VERIFY_SHELLS = ("default", "powershell", "cmd", "sh")
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,7 @@ class PhaseSpec:
     max_retries: int = DEFAULT_MAX_RETRIES
     verify_timeout_sec: float = DEFAULT_VERIFY_TIMEOUT_SEC
     require_state_update: bool | None = None
+    verify_shell: str | None = None
 
     @property
     def needs_state_update(self) -> bool:
@@ -78,6 +80,17 @@ def load_plan(plan_path: str | Path, work_dir: Path | None = None) -> PlanSpec:
         prompt = str(item.get("prompt") or "").strip()
         if not name or not prompt:
             raise ValueError(f"Phase at index {idx} requires non-empty 'name' and 'prompt'")
+        raw_shell = item.get("verify_shell")
+        verify_shell = (
+            str(raw_shell).strip().lower()
+            if raw_shell is not None and str(raw_shell).strip()
+            else None
+        )
+        if verify_shell is not None and verify_shell not in VALID_VERIFY_SHELLS:
+            raise ValueError(
+                f"Phase at index {idx} has invalid verify_shell {verify_shell!r}; "
+                f"expected one of {VALID_VERIFY_SHELLS}"
+            )
         phases.append(
             PhaseSpec(
                 name=name,
@@ -95,6 +108,7 @@ def load_plan(plan_path: str | Path, work_dir: Path | None = None) -> PlanSpec:
                     if "require_state_update" in item and item["require_state_update"] is not None
                     else None
                 ),
+                verify_shell=verify_shell,
             )
         )
 
@@ -421,10 +435,33 @@ def run_verify(
     verify_cmd: str,
     cwd: Path,
     timeout_sec: float = DEFAULT_VERIFY_TIMEOUT_SEC,
+    verify_shell: str | None = None,
 ) -> tuple[int, str]:
     """Run local deterministic verification command without consuming LLM tokens."""
+    shell_mode = (
+        verify_shell.strip().lower()
+        if isinstance(verify_shell, str) and verify_shell.strip()
+        else None
+    )
+    if shell_mode not in (None, *VALID_VERIFY_SHELLS):
+        raise ValueError(f"Invalid verify_shell: {verify_shell!r}")
+
+    if shell_mode in (None, "default"):
+        cmd: str | list[str] = verify_cmd
+        use_shell = True
+    elif shell_mode == "powershell":
+        exe = "powershell" if os.name == "nt" else "pwsh"
+        cmd = [exe, "-NoProfile", "-Command", verify_cmd]
+        use_shell = False
+    elif shell_mode == "cmd":
+        cmd = ["cmd", "/c", verify_cmd]
+        use_shell = False
+    else:
+        cmd = ["sh", "-c", verify_cmd]
+        use_shell = False
+
     popen_kwargs: dict[str, Any] = {
-        "shell": True,
+        "shell": use_shell,
         "cwd": str(cwd),
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
@@ -437,7 +474,7 @@ def run_verify(
     else:
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
-    proc = subprocess.Popen(verify_cmd, **popen_kwargs)
+    proc = subprocess.Popen(cmd, **popen_kwargs)
     try:
         stdout, stderr = proc.communicate(timeout=timeout_sec)
     except subprocess.TimeoutExpired as exc:
@@ -548,6 +585,7 @@ def execute_plan(
                 phase.verify_cmd,
                 cwd,
                 timeout_sec=phase.verify_timeout_sec,
+                verify_shell=phase.verify_shell,
             )
             if rc == 0 and state_updated:
                 passed = True

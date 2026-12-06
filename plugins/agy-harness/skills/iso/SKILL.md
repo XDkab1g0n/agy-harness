@@ -22,4 +22,4 @@ Offload noisy work via `run_workflow`:
     ]
   }
   ```
-- Split independent angles into multiple `tasks` (`mode: "parallel"`); use `"pipeline"` only when later steps depend on earlier ones.
+- Split independent angles into multiple `tasks` (`mode: "parallel"`); use `"pipeline"` when later steps depend on earlier ones—each step's JSON result is passed into the next task's prompt (appended automatically, or substituted at `{prev}`).

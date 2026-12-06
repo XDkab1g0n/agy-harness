@@ -487,6 +487,65 @@ class TestPhaseRunner(unittest.TestCase):
             self.assertIn("truncated middle", bounded)
             self.assertNotIn("\ufffd", bounded)
 
+    def test_verify_shell_powershell_and_validation(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bad_plan = tmp_path / "bad_plan.json"
+            bad_plan.write_text(
+                json.dumps(
+                    {
+                        "phases": [
+                            {
+                                "name": "bad",
+                                "prompt": "p",
+                                "verify_cmd": "echo ok",
+                                "verify_shell": "zsh",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_plan(bad_plan, work_dir=tmp_path)
+
+            if os.name == "nt":
+                plan_file = tmp_path / "ps_plan.json"
+                plan_file.write_text(
+                    json.dumps(
+                        {
+                            "state_file": ".harness/state.md",
+                            "poll_interval_sec": 0.2,
+                            "phases": [
+                                {
+                                    "name": "ps-verify",
+                                    "model": "flash",
+                                    "prompt": "Check PS",
+                                    "verify_cmd": "Write-Output 'ps_ok'; exit 0",
+                                    "verify_shell": "powershell",
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                plan = load_plan(plan_file, work_dir=tmp_path)
+                self.assertEqual(plan.phases[0].verify_shell, "powershell")
+                server_state = _MockServerState()
+                server = HTTPServer(("127.0.0.1", 0), _make_handler(server_state))
+                port = server.server_address[1]
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    client = ConversationClient(f"127.0.0.1:{port}", "csrf-test")
+                    summary = execute_plan(plan, client=client, dry_run=False)
+                    self.assertEqual(summary[0]["status"], "passed")
+                finally:
+                    server.shutdown()
+                    server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

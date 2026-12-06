@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import subprocess
 import sys
 import tempfile
@@ -70,7 +71,15 @@ class TestInstallPlugin(unittest.TestCase):
                 install_plugin(target=target)
                 self.assertFalse(stale_file.exists())
                 self.assertFalse(stale_dir.exists())
-                self.assertIn('"0.4.0"', (target / "plugin.json").read_text(encoding="utf-8"))
+                expected_version = json.loads(
+                    (
+                        Path(__file__).resolve().parents[1]
+                        / "plugins"
+                        / "agy-harness"
+                        / "plugin.json"
+                    ).read_text(encoding="utf-8")
+                )["version"]
+                self.assertIn(expected_version, (target / "plugin.json").read_text(encoding="utf-8"))
                 self.assertTrue((sidecar_dir / "server.py").is_file())
             finally:
                 if proc.stdin:
