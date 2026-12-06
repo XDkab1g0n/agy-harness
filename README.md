@@ -6,7 +6,7 @@ Minimalist, zero-dependency (Python 3 stdlib) outer-orchestration harness for **
 
 | Scenario | How to use | What happens |
 | --- | --- | --- |
-| 1. Daily chat | *(Automatic)* | `PreInvocation` meter shows ctx/cache in UI; silent to model unless thresholds trip. |
+| 1. Daily chat | *(Automatic)* | `PreInvocation` stays silent (`{}`) on normal invocations for zero KV-cache noise and injects a compact `[harness]` alert when thresholds trip (optional UI meter via `emit_user_markdown: true`). |
 | 2. Noisy exploration / debugging | `/iso <task>` | Runs `workflows/isolate.py` in clean sub-context(s), returns compact JSON only. |
 | 3. Context full (`CRITICAL_CTX`) | `/handoff` | Writes `.harness/state.md` and opens a fresh session via `runner/handoff.py`. |
 | 4. Multi-phase long task | `/relay <goal>` | Generates `.harness/plan.json`, previews `--dry-run`, and runs `phase_runner.py`. |
@@ -16,7 +16,7 @@ Minimalist, zero-dependency (Python 3 stdlib) outer-orchestration harness for **
 1. **Zero-Noise Telemetry & Context Guard (`plugins/agy-harness/`)**
    - `hooks.json` registers a `PreInvocation` hook (`hooks/pre_invocation.py`, emitting ASCII-safe UTF-8 JSON for Windows `cp950` compatibility).
    - Incrementally tails Antigravity's `transcript.jsonl` via an offset + prefix/tail-hash cursor (`parse_transcript_incremental`) with atomic state writes for real `input_tokens`, `cache_read_tokens`, turn/invocation counts, consecutive errors, and elapsed time.
-   - **KV-Cache protection**: Under normal operation, renders a crisp 1-line meter only to the UI (`metadata.user_markdown`) while sending `systemMessage: ""` to the model—zero wasted context tokens and zero prefix-cache disruption.
+   - **KV-Cache protection**: Under normal operation (`emit_user_markdown: false`, default), `PreInvocation` returns `{}`—zero wasted context tokens and zero prefix-cache disruption. When thresholds trip, it emits a plain `systemMessage` without `metadata` so Antigravity builds without `metadata.user_markdown` support reliably deliver alerts. Opt in with `emit_user_markdown: true` to render the inline UI meter (`metadata.user_markdown`) on supported builds.
    - Emits a single-line compact alert to the model only when thresholds trip (with cooldown, severity-escalation, model-switch, and input-dilution guards).
 
 2. **Ultra-Thin Slash Skills (`plugins/agy-harness/skills/`)**
@@ -56,6 +56,7 @@ Copy `config.example.json` to `config.json` (repo root) or `$PLUGIN_DATA/config.
 - `consecutive_errors_warn` (default `2`)
 - `cooldown_invocations` (default `4`)
 - `ui_every_n` (default `3`)
+- `emit_user_markdown` (default `false`; set `true` only on Antigravity builds that support `systemMessage.metadata.user_markdown`)
 - `model_thresholds` (optional map of model pattern -> `warn_context_tokens` / `critical_context_tokens` overrides)
 
 ## Cross-Session Runner Usage

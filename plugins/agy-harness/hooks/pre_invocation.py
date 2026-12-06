@@ -44,7 +44,10 @@ def run_hook(payload: dict) -> dict:
     if conversation_id and (decision.state_changed or cursor_changed):
         save_state(conversation_id, state_to_save, plugin_data)
 
-    return build_hook_response(decision)
+    return build_hook_response(
+        decision,
+        emit_user_markdown=bool(config.get("emit_user_markdown", False)),
+    )
 
 
 def _read_stdin_utf8() -> str:

@@ -23,6 +23,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "consecutive_errors_warn": 2,
     "cooldown_invocations": 4,
     "ui_every_n": 3,
+    "emit_user_markdown": False,
     "model_thresholds": {},
 }
 
@@ -94,6 +95,9 @@ def load_config(plugin_data_dir: str | None = None) -> dict[str, Any]:
                     if key == "model_thresholds":
                         if isinstance(raw[key], dict):
                             cfg[key] = dict(raw[key])
+                    elif key == "emit_user_markdown":
+                        if isinstance(raw[key], bool):
+                            cfg[key] = raw[key]
                     else:
                         cfg[key] = raw[key]
             break
@@ -512,18 +516,27 @@ def evaluate_guard(
     )
 
 
-def build_hook_response(decision: GuardDecision) -> dict[str, Any]:
+def build_hook_response(
+    decision: GuardDecision,
+    *,
+    emit_user_markdown: bool = False,
+) -> dict[str, Any]:
     """Build Antigravity PreInvocation JSON response; returns {} when silent."""
-    if not decision.ui_markdown and not decision.model_message:
+    if emit_user_markdown:
+        if not decision.ui_markdown and not decision.model_message:
+            return {}
+        step: dict[str, Any] = {"systemMessage": decision.model_message}
+        if decision.ui_markdown:
+            step["metadata"] = {"user_markdown": decision.ui_markdown}
+        return {"injectSteps": [{"systemMessage": step}]}
+
+    if not decision.model_message:
         return {}
     return {
         "injectSteps": [
             {
                 "systemMessage": {
                     "systemMessage": decision.model_message,
-                    "metadata": {
-                        "user_markdown": decision.ui_markdown,
-                    },
                 }
             }
         ]

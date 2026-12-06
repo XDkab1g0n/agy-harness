@@ -6,6 +6,7 @@
   "consecutive_errors_warn": 2,
   "cooldown_invocations": 4,
   "ui_every_n": 3,
+  "emit_user_markdown": false,
   "model_thresholds": {
     "gemini": {
       "warn_context_tokens": 120000,

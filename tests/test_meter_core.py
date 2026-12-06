@@ -16,6 +16,7 @@ from meter_core import (  # noqa: E402
     TranscriptMetrics,
     build_hook_response,
     evaluate_guard,
+    load_config,
     parse_transcript,
     parse_transcript_incremental,
     resolve_context_thresholds,
@@ -119,10 +120,63 @@ class TestMeterCore(unittest.TestCase):
         self.assertEqual(decision.model_message, "")
         self.assertIsNone(decision.alert_code)
         self.assertIn("25.0k", decision.ui_markdown)
-        resp = build_hook_response(decision)
+        self.assertEqual(build_hook_response(decision), {})
+
+        resp = build_hook_response(decision, emit_user_markdown=True)
         step = resp["injectSteps"][0]["systemMessage"]
         self.assertEqual(step["systemMessage"], "")
         self.assertIn("25.0k", step["metadata"]["user_markdown"])
+
+    def test_build_hook_response_alert_and_emit_user_markdown_flag(self) -> None:
+        d_warn = evaluate_guard(
+            TranscriptMetrics(context_tokens=85000, latest_cache_hit_pct=80.0, invocations=4),
+            invocation_num=2,
+            config=DEFAULT_CONFIG,
+        )
+        self.assertEqual(d_warn.alert_code, "WARN_CTX")
+
+        # Default (emit_user_markdown=False): plain systemMessage without metadata
+        resp_default = build_hook_response(d_warn)
+        step_default = resp_default["injectSteps"][0]["systemMessage"]
+        self.assertEqual(step_default["systemMessage"], d_warn.model_message)
+        self.assertNotIn("metadata", step_default)
+
+        # Opt-in (emit_user_markdown=True) with ui_markdown present: includes metadata
+        resp_ui = build_hook_response(d_warn, emit_user_markdown=True)
+        step_ui = resp_ui["injectSteps"][0]["systemMessage"]
+        self.assertEqual(step_ui["systemMessage"], d_warn.model_message)
+        self.assertIn("WARN_CTX", step_ui["metadata"]["user_markdown"])
+
+        # Opt-in with empty ui_markdown (e.g., invocations=0 + TURN_SPIN): omits metadata
+        d_no_ui = evaluate_guard(
+            TranscriptMetrics(context_tokens=0, invocations=0, invocations_in_turn=12),
+            invocation_num=12,
+            config=DEFAULT_CONFIG,
+        )
+        self.assertEqual(d_no_ui.alert_code, "TURN_SPIN")
+        self.assertEqual(d_no_ui.ui_markdown, "")
+        resp_no_ui = build_hook_response(d_no_ui, emit_user_markdown=True)
+        step_no_ui = resp_no_ui["injectSteps"][0]["systemMessage"]
+        self.assertEqual(step_no_ui["systemMessage"], d_no_ui.model_message)
+        self.assertNotIn("metadata", step_no_ui)
+
+    def test_load_config_validates_emit_user_markdown_boolean(self) -> None:
+        self.assertFalse(DEFAULT_CONFIG["emit_user_markdown"])
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin_data = Path(tmp)
+            (plugin_data / "config.json").write_text(
+                json.dumps({"emit_user_markdown": True}),
+                encoding="utf-8",
+            )
+            cfg_true = load_config(str(plugin_data))
+            self.assertTrue(cfg_true["emit_user_markdown"])
+
+            (plugin_data / "config.json").write_text(
+                json.dumps({"emit_user_markdown": "false"}),
+                encoding="utf-8",
+            )
+            cfg_invalid = load_config(str(plugin_data))
+            self.assertFalse(cfg_invalid["emit_user_markdown"])
 
     def test_silent_on_non_sampled_normal_invocation(self) -> None:
         m = TranscriptMetrics(
@@ -133,6 +187,7 @@ class TestMeterCore(unittest.TestCase):
         )
         decision = evaluate_guard(m, invocation_num=2, config=DEFAULT_CONFIG, prev_state={})
         self.assertEqual(build_hook_response(decision), {})
+        self.assertEqual(build_hook_response(decision, emit_user_markdown=True), {})
 
     def test_warn_critical_error_spin_and_cache_drop_triggers(self) -> None:
         cfg = dict(DEFAULT_CONFIG)

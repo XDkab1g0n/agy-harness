@@ -2,7 +2,7 @@
   "name": "agy-harness",
   "displayName": "AGY Harness",
   "description": "Minimalist outer-orchestration harness: zero-noise context/KV-cache telemetry guard and /iso, /handoff, /relay shortcuts.",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "author": "XDkab1g0n",
   "repository": "https://github.com/XDkab1g0n/agy-harness",
   "suggestedPrompts": [
